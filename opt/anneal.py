@@ -153,9 +153,9 @@ def _restart_overlapping(edits, landed):
 def _ingest_proposals(anneal_dir, edits_state, units, agent_dir, stats):
     pdir = anneal_dir / "proposals"
     if not pdir.is_dir():
-        return
+        return []
     loaded = [(float(p.get("ts") or 0.0), f.name, f, p) for f in pdir.glob("*.json") if isinstance((p := _read_json(f, None)), dict)]
-    edits = edits_state["edits"]
+    edits, consumed = edits_state["edits"], []
     for _, _, pfile, prop in sorted(loaded, key=lambda x: (x[0], x[1])):
         locus, op, target, diff = prop.get("locus", ""), prop.get("op", ""), prop.get("target", ""), prop.get("diff", "")
         regime, ts = prop.get("regime", "F"), float(prop.get("ts") or time.time())
@@ -180,7 +180,8 @@ def _ingest_proposals(anneal_dir, edits_state, units, agent_dir, stats):
                 _restart_overlapping(edits, entry)
                 stats["accepted"] += 1
         stats["proposals_ingested"] += 1
-        pfile.unlink(missing_ok=True)
+        consumed.append(pfile)
+    return consumed
 
 def _handle_owner_order(agent_dir, units, edits, ev, stats, emitted):
     text, scope = (ev.get("text") or "").strip(), (ev.get("scope") or "global").strip()
@@ -349,7 +350,7 @@ def run_pass(agent_dir, memory_limit=10000):
         edits_state.setdefault("events_offset", 0)
         edits_state.setdefault("edits", [])
         emitted = []
-        _ingest_proposals(anneal_dir, edits_state, units, adir, stats)
+        consumed = _ingest_proposals(anneal_dir, edits_state, units, adir, stats)
         if events_path.exists():
             raw = events_path.read_bytes()
             offset = int(edits_state.get("events_offset", 0))
@@ -380,7 +381,6 @@ def run_pass(agent_dir, memory_limit=10000):
             with events_path.open("a") as f:
                 for row in emitted:
                     f.write(json.dumps(row) + "\n")
-            edits_state["events_offset"] = events_path.stat().st_size
         if units or managed:
             if not managed and (mem_path := adir / "MEMORY.md").is_file():
                 for idx, raw_ln in enumerate(mem_path.read_text().splitlines(), 1):
@@ -392,6 +392,8 @@ def run_pass(agent_dir, memory_limit=10000):
             stats["memory_chars"], stats["render_hash"] = len(rendered), rhash
             _write_json(units_path, units)
         _write_json(edits_path, edits_state)
+        for pfile in consumed:
+            pfile.unlink(missing_ok=True)
     return stats
 
 if __name__ == "__main__":
