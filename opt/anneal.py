@@ -37,8 +37,10 @@ def owner_verdict(messages):
     for m in messages:
         body = re.sub(r"^<system-message>|</system-message>$", "", str(m.get("content") or "")) if isinstance(m, dict) and m.get("role") == "user" else ""
         if body.startswith("[telegram "):
-            return "corrected" if OWNER_CORRECTION_RE.search(body.split("]", 1)[-1].replace("\u2019", "'")) else "confirmed"
+            text = OWNER_PRAISED_FIX_RE.sub("", body.split("]", 1)[-1].replace("\u2019", "'"))
+            return "corrected" if OWNER_CORRECTION_RE.search(text) else "confirmed"
     return None
+OWNER_PRAISED_FIX_RE = re.compile(r"\bfix(?:ed|ing)\s+(?:\w+\s+){0,2}?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # praise for a repair, not a correction
 
 def in_flight(primary):
     """Acts still on their way to the primary (trigger file or queue): none has had a chance to work yet."""
