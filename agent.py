@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Minimal agent."""
-import base64, contextlib, fcntl, hashlib, importlib.util, json, mimetypes, os, pathlib, pwd, re, requests, shutil, signal, subprocess, sys, threading, time
+import base64, contextlib, fcntl, glob, hashlib, importlib.util, json, mimetypes, os, pathlib, pwd, re, requests, shlex, shutil, signal, subprocess, sys, threading, time
 sys.modules.setdefault("agent", sys.modules[__name__])
 
 AGENT_DIR = sys.argv[1] if len(sys.argv) > 1 else "agent"
@@ -316,6 +316,65 @@ def clip(s):
     h = CFG["tool_output_limit"] // 2
     return f"{s[:h]}\n... {len(s) - 2*h} chars truncated, {stash(s)} ...\n{s[-h:]}"
 
+# Single-writer fences: state with exactly one writer, which no tool call may overwrite or delete.
+def _primary_dir():
+    if _is_subconscious():
+        return pathlib.Path(CFG.get("primary_dir") or pathlib.Path(AGENT_DIR).resolve().parent / "agent").resolve()
+    return pathlib.Path(AGENT_DIR).resolve()
+
+def _memory_managed(agent_dir):  # opt/anneal.py renders MEMORY.md once its ledger (or an older units.json) holds units
+    try:
+        if any(k.startswith("unit:") for k in json.loads((agent_dir / "anneal" / "ledger.json").read_text())):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(json.loads((agent_dir / "anneal" / "units.json").read_text()))
+    except Exception:
+        return False
+
+def _fenced(path):
+    p, primary, own = pathlib.Path(path).resolve(), _primary_dir(), pathlib.Path(AGENT_DIR).resolve()
+    proposals = primary / "anneal" / "proposals"
+    anneal_owned = any(p.is_relative_to(d / "anneal") and not p.is_relative_to(d / "anneal" / "proposals") for d in (primary, own))
+    if anneal_owned or (p == primary / "MEMORY.md" and (_is_subconscious() or _memory_managed(primary))):
+        return (f"error: {path} has a single writer (opt/anneal.py); direct writes are fenced. Propose the change instead: "
+                f"PROPOSE(locus, op, target, diff, rationale, regime), or WRITE_FILE a proposal JSON with those fields into {proposals}/.")
+    if _is_subconscious() and (p == own / "triggers" or (p.parent == own / "triggers" and p.suffix == ".json")):
+        return f"error: {path} holds your own wake triggers; the harness owns them (single-writer fence), so they cannot be overwritten or deleted."
+    return None
+
+_BASH_WRITERS = {"rm": 0, "unlink": 0, "shred": 0, "truncate": 0, "touch": 0, "tee": 0, "mv": 0, "cp": -1, "install": -1, "ln": -1}
+
+def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of common writers
+    targets = []
+    for line in cmd.splitlines():
+        try:
+            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            toks = list(lex)
+        except ValueError:
+            continue
+        words = []
+        for i, t in enumerate(toks + [";"]):
+            if not set(t) <= set("();<>|&"):
+                words.append(t)
+                continue
+            if ">" in t and i + 1 < len(toks):
+                targets.append(toks[i + 1])
+            while words and ("=" in words[0] or words[0] in ("sudo", "env", "nohup", "command", "exec", "xargs")):
+                words.pop(0)
+            name = os.path.basename(words[0]) if words else ""
+            args = [w for w in words[1:] if not w.startswith("-")]
+            if name in _BASH_WRITERS:
+                targets += args[_BASH_WRITERS[name]:]
+            elif name in ("sed", "perl") and any(w.startswith("-i") or w == "--in-place" for w in words):
+                targets += args
+            elif name == "dd":
+                targets += [w[3:] for w in args if w.startswith("of=")]
+            words = []
+    return next((err for t in targets for g in (glob.glob(t) or [t]) if (err := _fenced(g))), None)
+
 def read_file(args):
     path = args["path"]
     try:
@@ -333,11 +392,15 @@ def read_file(args):
 
 def write_file(args):
     path = args["path"]
+    if err := _fenced(path):
+        return err
     open(path, "w").write(args["content"])
     return f"wrote {path} ({len(args['content'])} chars)"
 
 def edit_file(args):
     path, old, new = args["path"], args["old"], args["new"]
+    if err := _fenced(path):
+        return err
     text = open(path).read()
     count = text.count(old)
     if not args.get("replace_all") and count != 1:
@@ -348,6 +411,8 @@ def edit_file(args):
     return f"edited {path}" + (f" ({count} replacements)" if args.get("replace_all") else "")
 
 def bash(args):
+    if err := _bash_fenced(args["cmd"]):
+        return err
     return subprocess.Popen(args["cmd"], shell=True, executable=_BASH, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 def search(args):
