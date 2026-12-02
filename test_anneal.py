@@ -573,8 +573,9 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertEqual((ledger["unit:u2"]["granularity"], ledger["unit:u2"]["text"]), ("fine", "Drain blue, then green, then reset staging."))
         self.assertGreater(anneal.inertia(ledger["unit:u2"]), 1.0)  # the counted lookup and the new one both re-expand it
         old = {"wake:x": {"act": {"w": 1.0, "l": 0.0, "sr": 0.0}, "rest": {"w": 0.0, "l": 0.0, "sr": 0.0}, "open": {"arm": "act"}}}
-        anneal.save_ledger(adir / "old.json", old)  # a ledger and a digest copied before the one-element engine
-        self.assertEqual(anneal.ledger_settle(anneal.load_ledger(adir / "old.json"), "wake:x", 1.0)["arm"], "act")
+        anneal.save_ledger(adir / "ledger.json", old)  # a ledger and a digest copied before the one-element engine
+        self.assertIn("unit:u2", anneal.load_ledger(adir / "ledger.json"))  # it writes only its wake: elements
+        self.assertEqual(anneal.ledger_settle(anneal.load_ledger(adir / "ledger.json"), "wake:x", 1.0)["arm"], "act")
         self.assertIn("- Cite sources.", (self.primary / "MEMORY.md").read_text())
 
     def test_switching_cost_is_hysteresis_and_free_elements_draw(self):

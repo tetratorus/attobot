@@ -129,7 +129,8 @@ def settle(ledger, key, v, arm=None, base=None, bits=None):
     return {**op, "v": round(v, 3), "turn": turn}
 
 def save_ledger(path, data):
-    _write_json(pathlib.Path(path), data)
+    with ledger(pathlib.Path(path).parent.parent) as cur:  # an older digest owns only its wake: elements
+        cur.update({k: v for k, v in data.items() if k.startswith("wake:")})
 
 ledger_choose, ledger_settle, ledger_mean = choose, settle, mean  # for digests copied before the one-element engine
 
