@@ -528,6 +528,26 @@ time.sleep(60)
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1180.0), "")
         self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
 
+    def test_surprisal_digest_resets_tool_streak_between_requests(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_reset")
+        primary = self.root / "agent_reset"
+        primary.mkdir()
+        state = self.root / "sub_reset/.surprisal_state.json"
+
+        # 3 independent completed requests calling the same tool must NOT trigger tool_loop
+        for i, ts in enumerate((1000.0, 1060.0, 1120.0), 1):
+            turn = [
+                {"role": "user", "content": f"check status {i}"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"git status\"}"}}]},
+                {"role": "tool", "tool_call_id": f"c{i}", "content": "clean"},
+                {"role": "assistant", "content": "all clean"},
+            ]
+            with (primary / "messages.jsonl").open("a") as f:
+                for m in turn:
+                    f.write(json.dumps(m) + "\n")
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            self.assertNotIn("tool_loop", res)
+
 
 if __name__ == "__main__":
     unittest.main()

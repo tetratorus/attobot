@@ -187,6 +187,8 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
         if role == "user":
             last_user_sys = bool(SYS_MSG_RE.fullmatch(content))
             had_tool_since_user = False
+            consecutive_call = None
+            consecutive_run = 0
             if unwrapped.startswith("[mail from "):
                 peer_mails += 1
         elif role == "tool":
@@ -216,8 +218,10 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
                         outward_attachments += 1
                     if HIGH_STAKES_RE.search(targs):
                         high_stakes.append(f"{tname}({targs[:60]})")
-            elif content.strip():
-                if not last_user_sys or had_tool_since_user:
+            else:
+                consecutive_call = None
+                consecutive_run = 0
+                if content.strip() and (not last_user_sys or had_tool_since_user):
                     outward_replies += 1
 
     life_filtered = [
