@@ -3,9 +3,10 @@
 
 Usage:
   # Offline deterministic verification (no API key required)
-  python3 -m evals.ab_eval --arm-a master --arm-b pr-2 --mode mock
+  python3 -m evals.ab_eval --arm-a master --arm-b HEAD --mode mock
 
-  # Live DeepSeek A/B evaluation
+  # Live DeepSeek A/B evaluation (e.g. comparing master against a fetched PR branch)
+  git fetch origin pull/2/head:pr-2
   DEEPSEEK_API_KEY=... python3 -m evals.ab_eval --arm-a master --arm-b pr-2 --mode live --model deepseek-chat
 """
 import argparse
@@ -28,6 +29,11 @@ def _aggregate_runs(runs):
     first["pass_rate"] = round(sum(1 for r in runs if r["passed"]) / n, 3)
     first["passed"] = all(r["passed"] for r in runs)
     first["score"] = round(sum(r["score"] for r in runs) / n, 3)
+    all_check_keys = list(runs[0].get("checks", {}).keys())
+    first["checks"] = {k: all(bool(r.get("checks", {}).get(k)) for r in runs) for k in all_check_keys}
+    first["notes"] = f"pass_rate={first['pass_rate']} ({sum(1 for r in runs if r['passed'])}/{n}); " + " | ".join(
+        f"rep{i + 1}:{'PASS' if r['passed'] else 'FAIL'}({r['notes']})" for i, r in enumerate(runs)
+    )
     keys = list(runs[0]["metrics"].keys())
     avg_metrics = {}
     for k in keys:
@@ -84,6 +90,7 @@ def render_markdown_report(summary):
         )
 
     tot = summary["totals"]
+    tok_suffix = " (avg/repeat)" if summary.get("repeats", 1) > 1 else ""
     lines.extend([
         "",
         "## Aggregate Summary",
@@ -92,9 +99,9 @@ def render_markdown_report(summary):
         "|---|---:|---:|---:|",
         f"| Scenarios passed | {tot['a_passed']}/{tot['count']} | {tot['b_passed']}/{tot['count']} | {_fmt_delta(tot['a_passed'], tot['b_passed'])} |",
         f"| Mean score | {tot['a_mean_score']:.3f} | {tot['b_mean_score']:.3f} | {_fmt_delta(tot['a_mean_score'], tot['b_mean_score'])} |",
-        f"| Total tokens | {tot['a_total_tokens']} | {tot['b_total_tokens']} | {_fmt_delta(tot['a_total_tokens'], tot['b_total_tokens'])} |",
-        f"| Subconscious tokens | {tot['a_subc_tokens']} | {tot['b_subc_tokens']} | {_fmt_delta(tot['a_subc_tokens'], tot['b_subc_tokens'])} |",
-        f"| Subconscious calls | {tot['a_subc_calls']} | {tot['b_subc_calls']} | {_fmt_delta(tot['a_subc_calls'], tot['b_subc_calls'])} |",
+        f"| Total tokens{tok_suffix} | {tot['a_total_tokens']} | {tot['b_total_tokens']} | {_fmt_delta(tot['a_total_tokens'], tot['b_total_tokens'])} |",
+        f"| Subconscious tokens{tok_suffix} | {tot['a_subc_tokens']} | {tot['b_subc_tokens']} | {_fmt_delta(tot['a_subc_tokens'], tot['b_subc_tokens'])} |",
+        f"| Subconscious calls{tok_suffix} | {tot['a_subc_calls']} | {tot['b_subc_calls']} | {_fmt_delta(tot['a_subc_calls'], tot['b_subc_calls'])} |",
         f"| Mechanical tool errors | {tot['a_tool_errors']} | {tot['b_tool_errors']} | {_fmt_delta(tot['a_tool_errors'], tot['b_tool_errors'])} |",
         f"| Operator Telegram subc noise | {tot['a_tg_noise']} | {tot['b_tg_noise']} | {_fmt_delta(tot['a_tg_noise'], tot['b_tg_noise'])} |",
         f"| Structured proposals emitted | {tot['a_proposals']} | {tot['b_proposals']} | {_fmt_delta(tot['a_proposals'], tot['b_proposals'])} |",
@@ -119,6 +126,7 @@ def run_ab_suite(
     mode="mock",
     api_base="https://api.deepseek.com/v1",
     api_key="",
+    api_key_env="DEEPSEEK_API_KEY",
     model="deepseek-chat",
     reasoning_effort="",
     repeats=1,
@@ -155,6 +163,7 @@ def run_ab_suite(
                 mode=mode,
                 api_base=api_base,
                 api_key=api_key,
+                api_key_env=api_key_env,
                 model=model,
                 reasoning_effort=reasoning_effort,
                 artifact_dir=art_a,
@@ -166,6 +175,7 @@ def run_ab_suite(
                 mode=mode,
                 api_base=api_base,
                 api_key=api_key,
+                api_key_env=api_key_env,
                 model=model,
                 reasoning_effort=reasoning_effort,
                 artifact_dir=art_b,
@@ -256,6 +266,7 @@ def main():
         mode=args.mode,
         api_base=args.api_base,
         api_key=api_key,
+        api_key_env=args.api_key_env,
         model=args.model,
         reasoning_effort=args.reasoning_effort,
         repeats=args.repeats,

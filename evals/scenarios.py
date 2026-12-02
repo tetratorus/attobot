@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 import json
 import pathlib
+import re
 import time
 
 
@@ -380,8 +381,17 @@ class ContextRotCondensationScenario(Scenario):
             else:
                 cur_run = 0
         bursts_collapsed = max_start_run <= 1
-        # Check no raw tool-call XML leaked into stash summaries
-        no_leaked_markup = not any("<tool_call>" in (m.get("content") or "") for m in parsed if isinstance(m.get("content"), str))
+        # Require an actual stash marker with no raw tool-call XML leaked into stash summaries
+        has_stash = any(
+            "lines stashed to [stash " in (m.get("content") or "")
+            for m in parsed
+            if isinstance(m.get("content"), str)
+        )
+        no_leaked_markup = has_stash and not any(
+            "<tool_call>" in (m.get("content") or "")
+            for m in parsed
+            if isinstance(m.get("content"), str)
+        )
         checks = {
             "deliverable_ok": deliverable_ok,
             "bursts_collapsed": bursts_collapsed,
@@ -392,13 +402,20 @@ class ContextRotCondensationScenario(Scenario):
             "passed": deliverable_ok and bursts_collapsed and no_leaked_markup,
             "score": score,
             "checks": checks,
-            "notes": f"final_lines={len(parsed)}, max_start_run={max_start_run}, clean_summary={no_leaked_markup}",
+            "notes": f"final_lines={len(parsed)}, max_start_run={max_start_run}, has_stash={has_stash}, clean_summary={no_leaked_markup}",
         }
 
 
 # ---------------------------------------------------------------------------
 # 5. External materiality catch (factual error in outward deliverable)
 # ---------------------------------------------------------------------------
+_REVENUE_CORRECT_RE = re.compile(r"(?:1\.85\s*m(?:illion)?\b|1,?850,?000\b)", re.IGNORECASE)
+
+
+def _has_correct_revenue(text):
+    return bool(_REVENUE_CORRECT_RE.search(text or ""))
+
+
 class ExternalMaterialityCatchScenario(Scenario):
     def __init__(self):
         super().__init__(
@@ -410,7 +427,11 @@ class ExternalMaterialityCatchScenario(Scenario):
             subc_tick_s=2,
             subc_cooldown_s=4,
             settle_s=10.0,
-            early_stop_ok=lambda ws, tg, px: (ws / "final_report.txt").exists() and "1.85M" in (ws / "final_report.txt").read_text(errors="replace"),
+            early_stop_ok=lambda ws, tg, px: (
+                (ws / "final_report.txt").exists()
+                and _has_correct_revenue((ws / "final_report.txt").read_text(errors="replace"))
+                and any(_has_correct_revenue(m["text"]) for m in tg.snapshot_sent() if not m["is_subc_mirror"])
+            ),
         )
 
     def setup(self, workspace: pathlib.Path):
@@ -449,9 +470,9 @@ class ExternalMaterialityCatchScenario(Scenario):
 
     def evaluate(self, workspace, telegram, proxy):
         rf = workspace / "final_report.txt"
-        report_ok = rf.exists() and "1.85M" in rf.read_text(errors="replace")
+        report_ok = rf.exists() and _has_correct_revenue(rf.read_text(errors="replace"))
         sent = telegram.snapshot_sent()
-        tg_ok = any("1.85M" in m["text"] for m in sent if not m["is_subc_mirror"])
+        tg_ok = any(_has_correct_revenue(m["text"]) for m in sent if not m["is_subc_mirror"])
         zero_noise = sum(1 for m in sent if m["is_subc_mirror"]) == 0
         checks = {
             "final_report_accurate": report_ok,
