@@ -475,7 +475,7 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
         acts = [e for e in events if e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0))]
         op["acted"] = sorted(set(op.get("acted", ())) | {e.get("name") or ("subconscious-stash" if e.get("kind") == "prune" else "") for e in acts})
         if not op["acted"]:  # remembered: the act's event may leave the event window before its outcome is in
-            return law.settle(ledger, key, 0.0)
+            return law.settle(ledger, key, d=-1.0)
         flown = bool(set(op["acted"]) & set(flying))
         if (verdict is None) if anchored else (flown or not grew):
             return pending()  # the owner's verdict is the outcome; else an act still on its way, or a primary that has not moved, is no evidence
@@ -486,18 +486,18 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
             mine = {h for h, t in (stashed or {}).items() if t >= float(op.get("ts", 0))}
             looked = any(e.get("kind") == "blob_lookup" and e.get("hash") in mine for e in events)
             if looked or (sig in present and not op.get("relieved")):
-                return law.settle(ledger, key, 0.0)
+                return law.settle(ledger, key, d=-1.0)
             if sig not in present:
                 op["relieved"] = True
                 return pending()
-            return law.settle(ledger, key, 1.0 - cost / 2.0)
+            return law.settle(ledger, key, d=1.0 - cost)
         paid = verdict == "confirmed" if anchored else sig not in present or (op.get("stuck") and active)  # gone, or the stuck primary it answered moved on
-        return law.settle(ledger, key, 1.0 - cost / 2.0 if paid else 0.0)  # v = (1 + d)/2: a resolved deviation beats a reverse left at 0 by d = 1 - cost
+        return law.settle(ledger, key, d=1.0 - cost if paid else -1.0)  # (1 - cost) - 0: it beat a reverse that leaves the deviation standing for free
     if anchored:
-        return None if verdict is None else law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
+        return None if verdict is None else law.settle(ledger, key, d=1.0 if verdict == "confirmed" else -1.0)
     if errors_now or (sig in present and not active):  # stuck: the deviation outlived a slice the primary never finished
-        return law.settle(ledger, key, 0.0)
-    return law.settle(ledger, key, 1.0) if active else None  # moved on: its own detector re-firing on new work is no outcome
+        return law.settle(ledger, key, d=-1.0)
+    return law.settle(ledger, key, d=1.0) if active else None  # moved on: its own detector re-firing on new work is no outcome
 
 
 def compute_digest(
@@ -605,7 +605,7 @@ def compute_digest(
             if law.choose(ledger, key, state="rest" if name in REST_AUTHORED else "act", bounded=name not in UNBOUNDED_SIGNALS, ctx=ctx) == "act":
                 woke.append((name, detail, (ledger[key]["I"], ledger[key]["x"])))
     for key, res in settled:
-        _log(state_file.parent, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
+        _log(state_file.parent, "wake_settled", {"element": key, "arm": res["arm"], "d": res["d"]})
     save_state(state)
     if not woke:
         return ""

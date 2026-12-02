@@ -4,12 +4,13 @@
 Every element (wake, escalation, guidance unit, edit, fence) is a current state, `act` or its standing
 reverse `rest` (doing nothing, or the coarser form), with inertia I (bits of evidence it has survived) and
 heat x >= 0 (log2 evidence since it last led that the reverse beats it), kept in agent/anneal/ledger.json.
-choose runs the current state (a fence always acts; a censored rest probes its reverse); settle scores it.
+choose runs the current state (a fence always acts; a censored rest probes its reverse); settle scores it by its
+paired advantage d = (u - c) - (u_rev - c_rev) in [-1, 1] over its reverse, 0 a tie that carries no evidence.
 Past bits + log2(1 + I) the reverse takes over holding only the x bits that carried it in (the dead
 state's I is dropped); heat that would drop below 0 is survived evidence and moves into I. A trial (an edit) ends at its
 first survived challenge, so its heat floors at -bits instead: Wald's SPRT. MEMORY.md renders live units' text only.
 Owner orders, locus and granularity run on the same heat: an order is OWNER_START_INERTIA bits for or against a unit,
-a deviation recurring while its rule renders and a lookup of what a condensation dropped are certain losses (v = 0).
+a deviation recurring while its rule renders and a lookup of what a condensation dropped are certain losses (d = -1).
 """
 import contextlib, fcntl, hashlib, json, math, pathlib, re, sys, time
 
@@ -121,23 +122,24 @@ def choose(ledger, key, I=OWNER_START_INERTIA, state="act", bounded=True, ctx=No
     el["open"] = {"arm": arm, **(ctx or {})}
     return arm
 
-def settle(ledger, key, v, arm=None, bits=None, trial=False):
-    """Score the arm that ran (default: the open occasion) at value v in [0, 1], its reverse at 1 - v.
+def settle(ledger, key, v=None, arm=None, bits=None, trial=False, d=None):
+    """Score the arm that ran (default: the open occasion) by its paired advantage d in [-1, 1] over its reverse:
+    > 0 it beat the reverse, < 0 the reverse beat it, 0 a tie. The current state's heat grows by log2(1 - d/2).
+    A positional v in [0, 1] is the older half-scale v = (1 + d)/2, kept for digests copied before d.
     A trial (an edit) ends at its first survived challenge, so its heat floors at -bits (Wald) instead of 0 (Page)."""
     el = ledger.get(key) or {}
     op = el.pop("open", None) if arm is None else {"arm": arm}
     if not op or "state" not in el:
         return None
-    v = max(0.0, min(1.0, float(v)))
-    z = 1.0 - 2.0 * v if op["arm"] == el["state"] else 2.0 * v - 1.0
+    d = max(-1.0, min(1.0, 2.0 * float(v) - 1.0 if d is None else float(d)))
     bits = float(el.get("bits", FREE_BITS) if bits is None else bits)
-    el["x"] = float(el.get("x", 0.0)) + math.log2(1.0 + z / 2.0)
+    el["x"] = float(el.get("x", 0.0)) + math.log2(1.0 - (d if op["arm"] == el["state"] else -d) / 2.0)
     turn = "switch" if el["x"] > bar(el, bits) else "survive" if el["x"] < (-bits if trial else 0.0) else None
     if turn == "switch":
         el.update(state="rest" if el["state"] == "act" else "act", I=el["x"], x=0.0, n=0)
     elif turn:
         el["I"], el["x"] = el["I"] - el["x"], 0.0
-    return {**op, "v": round(v, 3), "turn": turn}
+    return {**op, "d": round(d, 3), "turn": turn}
 
 def bar(el, bits=None):
     """The heat a change of el needs: b + log2(1 + I), plus the telescoping restart term of an edit restarted j times."""
@@ -381,7 +383,7 @@ def _handle_observation(agent_dir, L, ev, stats):
             e.setdefault("seen_occasions", []).append(occ)
         old_len = len(_unit(L, e.get("target"))["text"]) if _unit(L, e.get("target")) else 0
         zp = _norm_z(z, (0 if e["op"] == "delete" else len(e.get("diff", ""))) - (old_len if e["op"] != "add" else 0))
-        turn = settle(L, f"edit:{edit_id}", (1.0 + zp) / 2.0, arm="act", trial=True)["turn"]
+        turn = settle(L, f"edit:{edit_id}", arm="act", trial=True, d=zp)["turn"]
         if turn == "switch":
             _accept(agent_dir, L, e, stats, ts)
         elif turn == "survive":
@@ -390,7 +392,7 @@ def _handle_observation(agent_dir, L, ev, stats):
     elif u := _unit(L, ev.get("unit_id")):
         rev = _reverse(u)
         zp = _norm_z(z, len(u["text"]) - len(rev))
-        turn = settle(L, f"unit:{u['id']}", (1.0 + zp) / 2.0, arm=u["state"], bits=REGIME_BITS.get(ev.get("regime") or "F", 8))["turn"]
+        turn = settle(L, f"unit:{u['id']}", arm=u["state"], bits=REGIME_BITS.get(ev.get("regime") or "F", 8), d=zp)["turn"]
         u["updated_at"] = ts
         if turn == "switch" and rev:
             _set_text(agent_dir, u, rev, "coarse", "rest", now=ts)
@@ -404,9 +406,9 @@ def _archive_of(agent_dir, u):
     return p if u.get("granularity") != "fine" and u.get("reexpandable", True) and u.get("archive_ref") and p.is_file() else None
 
 def _lost(L, u, agent_dir, ts, stats):
-    """A certain loss (v = 0, a deterministic check) for the unit's current form. On a switch a condensed form
+    """A certain loss (d = -1, a deterministic check) for the unit's current form. On a switch a condensed form
     re-expands; True means it lost and nothing finer is left to return to."""
-    if settle(L, f"unit:{u['id']}", 0.0, arm=u["state"], bits=REGIME_BITS["D"])["turn"] != "switch":
+    if settle(L, f"unit:{u['id']}", arm=u["state"], bits=REGIME_BITS["D"], d=-1.0)["turn"] != "switch":
         return False
     if p := _archive_of(agent_dir, u):
         u.update(state="act", x=0.0, text=p.read_text().strip(), granularity="fine", updated_at=ts)
