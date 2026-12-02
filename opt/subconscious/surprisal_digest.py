@@ -356,12 +356,15 @@ def _compute_signals(
     mem_path = primary / "MEMORY.md"
     cfg_path = primary / "config.json"
     mem_limit = 10000
-    context_limit = 400000
+    context_limit = int(128000 * 4 * 0.8)
     if cfg_path.exists():
         try:
             cfg_data = json.loads(cfg_path.read_text())
             mem_limit = int(cfg_data.get("memory_limit", 10000))
-            context_limit = int(cfg_data.get("context_limit", 400000))
+            if "context_tokens" in cfg_data:
+                context_limit = int(float(cfg_data["context_tokens"]) * 4 * 0.8)
+            elif "context_limit" in cfg_data:
+                context_limit = int(cfg_data["context_limit"])
         except Exception:
             pass
     if mem_path.exists():

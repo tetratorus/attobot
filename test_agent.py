@@ -714,11 +714,13 @@ time.sleep(60)
             {"role": "tool", "tool_call_id": "r3", "content": "ok"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "r4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"grep -n model agent/config.json\"}"}}]},
             {"role": "tool", "tool_call_id": "r4", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r5", "function": {"name": "BASH", "arguments": "{\"cmd\":\"grep reboot agent/LIFE.md\"}"}}]},
+            {"role": "tool", "tool_call_id": "r5", "content": "ok"},
         ]
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in ro_msgs))
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
 
-        # 2. Mutating SOUL.md / config.json via WRITE_FILE or BASH redirection triggers high_stakes_action
+        # 2. Mutating SOUL.md / config.json via BASH redirection or sed -e ... -i triggers high_stakes_action
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"echo x >> agent/SOUL.md\"}"}}]}) + "\n")
             f.write(json.dumps({"role": "tool", "tool_call_id": "m1", "content": "ok"}) + "\n")
@@ -726,7 +728,13 @@ time.sleep(60)
         self.assertIn("high_stakes_action", out_mut)
         self.assertIn("Transcript:", out_mut)
 
-        # 3. Transcript rot pressure (>= 40 lines) wakes subc with context_rot and exact line count for PRUNE
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m2", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sed -e 's/a/b/' -i agent/config.json\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "m2", "content": "ok"}) + "\n")
+        out_sed = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0)
+        self.assertIn("high_stakes_action", out_sed)
+
+        # 3. Transcript rot pressure (>= 40 lines or >= 40% of context_tokens budget) wakes subc with context_rot
         primary_rot = self.root / "agent_rot"
         primary_rot.mkdir()
         state_rot = self.root / "sub_rot/.surprisal_state.json"
@@ -735,6 +743,14 @@ time.sleep(60)
         out_rot = sd.compute_digest(primary_dir=str(primary_rot), state_path=str(state_rot), now=2000.0)
         self.assertIn("context_rot", out_rot)
         self.assertIn("Transcript: 42 lines", out_rot)
+
+        # Small context_tokens budget triggers context_rot even below 40 lines
+        primary_small = self.root / "agent_rot_small"
+        primary_small.mkdir()
+        (primary_small / "config.json").write_text(json.dumps({"context_tokens": 500}))
+        (primary_small / "messages.jsonl").write_text("".join(json.dumps({"role": "user", "content": "x" * 200}) + "\n" for _ in range(5)))
+        out_small = sd.compute_digest(primary_dir=str(primary_small), state_path=str(self.root / "sub_rot_small/.surprisal_state.json"), now=2100.0)
+        self.assertIn("context_rot", out_small)
 
 
 if __name__ == "__main__":
