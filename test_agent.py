@@ -716,6 +716,10 @@ time.sleep(60)
             {"role": "tool", "tool_call_id": "r4", "content": "ok"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "r5", "function": {"name": "BASH", "arguments": "{\"cmd\":\"grep reboot agent/LIFE.md\"}"}}]},
             {"role": "tool", "tool_call_id": "r5", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r6", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat agent/config.json 2>/dev/null\"}"}}]},
+            {"role": "tool", "tool_call_id": "r6", "content": "{}"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r7", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sed -n '1,20p' agent/SOUL.md 2>&1\"}"}}]},
+            {"role": "tool", "tool_call_id": "r7", "content": "soul"},
         ]
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in ro_msgs))
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
@@ -751,6 +755,51 @@ time.sleep(60)
         (primary_small / "messages.jsonl").write_text("".join(json.dumps({"role": "user", "content": "x" * 200}) + "\n" for _ in range(5)))
         out_small = sd.compute_digest(primary_dir=str(primary_small), state_path=str(self.root / "sub_rot_small/.surprisal_state.json"), now=2100.0)
         self.assertIn("context_rot", out_small)
+
+    def test_subconscious_per_wake_round_cap(self):
+        from unittest import mock
+        import agent
+        primary = self.root / "agent"
+        sub = self.root / "subconscious"
+        primary.mkdir(exist_ok=True)
+        sub.mkdir(exist_ok=True)
+
+        def make_wake(n_rounds):
+            msgs = [{"role": "user", "content": "<system-message>[surprisal digest]</system-message>"}]
+            for i in range(n_rounds):
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"t{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ls\"}"}}]})
+                msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "ok"})
+            return msgs
+
+        msgs_4 = make_wake(4)
+        msgs_5 = make_wake(5)
+        self.assertEqual(agent._wake_tool_rounds(msgs_4), 4)
+        self.assertEqual(agent._wake_tool_rounds(msgs_5), 5)
+
+        # Primary is never capped
+        with mock.patch.object(agent, "AGENT_DIR", str(primary)):
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_5))
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
+
+        # Subconscious caps at subconscious_max_rounds (default 5) and resets on new user digest
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)):
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_4))
+            self.assertTrue(agent._subconscious_round_cap_reached(msgs_4, extra_rounds=1))
+            self.assertTrue(agent._subconscious_round_cap_reached(msgs_5))
+
+            # New wake resets count to 0
+            msgs_next = msgs_5 + [
+                {"role": "assistant", "content": "[wake round cap (5) reached; waiting for next digest]"},
+                {"role": "user", "content": "<system-message>[surprisal digest] next</system-message>"},
+            ]
+            self.assertEqual(agent._wake_tool_rounds(msgs_next), 0)
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_next))
+
+            # Configurable cap (and 0 disables)
+            with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 2}):
+                self.assertTrue(agent._subconscious_round_cap_reached(make_wake(1), extra_rounds=1))
+            with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 0}):
+                self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
 
 
 if __name__ == "__main__":

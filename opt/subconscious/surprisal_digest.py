@@ -29,6 +29,7 @@ MUTATING_CMD_RE = re.compile(
     r"|\b(?:sed|perl)\b[^\n;|&]*\s-[^\s]*i\b|\bpython3?\s+-c|\bgit\s+(?:commit|push|reset|checkout|clean)\b",
     re.IGNORECASE,
 )
+STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&])")
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
     r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
@@ -54,7 +55,8 @@ def _is_high_stakes_call(tname, targs):
             cmd = targs or ""
         if HIGH_STAKES_CMD_RE.search(cmd):
             return True
-        if SENSITIVE_TARGET_RE.search(cmd) and MUTATING_CMD_RE.search(cmd):
+        cmd_clean = STDERR_REDIR_RE.sub(" ", cmd)
+        if SENSITIVE_TARGET_RE.search(cmd_clean) and MUTATING_CMD_RE.search(cmd_clean):
             return True
         return False
     return bool(HIGH_STAKES_CMD_RE.search(targs or ""))

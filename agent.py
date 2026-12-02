@@ -26,6 +26,7 @@ CFG = { # defaults
     "tool_output_limit": 5000,
     "subconscious_compact_lines": 40,
     "subconscious_compact_chars": 40000,
+    "subconscious_max_rounds": 5,
 }
 
 _BASH = "/bin/bash" if os.path.exists("/bin/bash") else None
@@ -808,6 +809,19 @@ def fatal(message):
     sys.exit(78)
 
 
+def _wake_tool_rounds(messages):
+    i = next((i for i, m in reversed(list(enumerate(messages))) if m.get("role") == "user"), None)
+    tail = messages[i + 1:] if i is not None else messages
+    return sum(1 for m in tail if m.get("role") == "assistant" and m.get("tool_calls"))
+
+
+def _subconscious_round_cap_reached(messages, extra_rounds=0):
+    if not _is_subconscious():
+        return False
+    cap = int(CFG.get("subconscious_max_rounds", 5))
+    return cap > 0 and (_wake_tool_rounds(messages) + extra_rounds) >= cap
+
+
 def _init_startup_state():
     path = pathlib.Path(f"{AGENT_DIR}/messages.jsonl")
     if _is_subconscious():
@@ -897,6 +911,16 @@ def main():
             continue
 
         system, life_tail, messages = build_system(), life_block(), load_messages()
+        if _subconscious_round_cap_reached(messages):
+            cap = int(CFG.get("subconscious_max_rounds", 5))
+            if not messages or messages[-1].get("role") != "assistant" or messages[-1].get("tool_calls"):
+                append_msg({"role": "assistant", "content": f"[wake round cap ({cap}) reached; waiting for next digest]"}, agent_dir=AGENT_DIR)
+            life(f"[subconscious_round_cap] reached {cap} tool rounds in one wake")
+            _log_anneal_event("subconscious_round_cap", {"max_rounds": cap})
+            owe_turn = False
+            last_hash = file_hash()
+            _flush_trigger_over_idle()
+            continue
         if len(system) + len(life_tail) + sum(len(json.dumps(m)) for m in messages) > (CFG["context_tokens"] * 4 * 0.8): # ≈4 chars/token, 20% buffer
             life(f"[stash_messages] {stash_messages({})}")
             system, life_tail, messages = build_system(), life_block(), load_messages()
@@ -932,6 +956,7 @@ def main():
         tail = messages[i + 1:] if i is not None else messages
         did_tool_call = bool(assistant.get("tool_calls")) or any(m.get("role") == "tool" or m.get("tool_calls") for m in tail)
         tool_results = []
+        cap_msg = None
         if not assistant.get("tool_calls"):
             append_msg(assistant)
             if not SYS_MSG.fullmatch(inbound.get("content") or "") or did_tool_call:
@@ -945,8 +970,16 @@ def main():
                 except Exception as e:
                     result = f"error: {e}"
                 tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
-            append_msg([assistant] + tool_results)
-            owe_turn = True
+            if _subconscious_round_cap_reached(messages, extra_rounds=1):
+                cap = int(CFG.get("subconscious_max_rounds", 5))
+                cap_msg = {"role": "assistant", "content": f"[wake round cap ({cap}) reached; waiting for next digest]"}
+                append_msg([assistant] + tool_results + [cap_msg])
+                life(f"[subconscious_round_cap] reached {cap} tool rounds in one wake")
+                _log_anneal_event("subconscious_round_cap", {"max_rounds": cap})
+                owe_turn = False
+            else:
+                append_msg([assistant] + tool_results)
+                owe_turn = True
 
         # Tool activity resets heartbeat cadence; idle heartbeat turns back off.
         if did_tool_call or _unwrap_sys_msg(inbound.get("content", "")).startswith("[trigger heartbeat]"):
@@ -965,7 +998,8 @@ def main():
 
         # anything appended mid-turn (telegram/bg/mail landed during the llm call or send) is inside
         # last_hash but wasn't in this turn's input — detect it or it would never get a turn
-        if not owe_turn and load_messages() != messages + [assistant] + tool_results:
+        written = [assistant] + tool_results + ([cap_msg] if cap_msg else [])
+        if not owe_turn and load_messages() != messages + written:
             owe_turn = True
         if not owe_turn:
             _maybe_compact_subconscious()
