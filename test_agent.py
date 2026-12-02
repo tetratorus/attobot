@@ -903,7 +903,7 @@ class SingleWriterFenceTests(unittest.TestCase):
             self._run(f"echo '- c' >> {mem}")
         self.assertEqual(mem.read_text(), "- b\n- c\n")
 
-    def test_bash_guard_follows_copies_subshells_and_heredocs(self):
+    def test_bash_guard_follows_copies_and_every_dir_a_cd_may_leave(self):
         ledger = self.primary / "anneal" / "ledger.json"
         ledger.write_text('{"live": 1}')
         bak = self.root / "bak" / "anneal"
@@ -917,12 +917,16 @@ class SingleWriterFenceTests(unittest.TestCase):
                 f"cp -t {self.primary}/anneal {self.root}/x.txt",
                 f"sed --in-place=.bak s/live/x/ {ledger}",
                 f"cd {self.primary} && (cd /tmp) && rm anneal/ledger.json",
+                f'cd {self.root}; echo "("; cd agent; echo ")"; rm anneal/ledger.json',
+                f'cd {self.root}; echo ";" cd /tmp; rm agent/anneal/ledger.json',
+                f'echo "<<" X\nrm {ledger}\nX',
+                f"cat > {self.root}/runbook.md <<'EOF'\nrm {ledger}\nEOF",
             ):
                 with self.subTest(cmd=cmd):
                     self.assertTrue(self._run(cmd).startswith("error:"))
-            self._run(f"cat > {self.root}/runbook.md <<'EOF'\nrm {ledger}\nEOF\ncp {self.root}/x.txt {self.primary}/")
+            self.assertTrue(self.agent.write_file({"path": str(self.root / "runbook.md"), "content": f"rm {ledger}\n"}).startswith("wrote"))
+            self._run(f"cp {self.root}/x.txt {self.primary}/")
         self.assertEqual(ledger.read_text(), '{"live": 1}')
-        self.assertIn(f"rm {ledger}", (self.root / "runbook.md").read_text())
         self.assertEqual((self.primary / "x.txt").read_text(), "x")
 
     def test_propose_writes_into_the_running_primary_whatever_its_name(self):

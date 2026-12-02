@@ -358,13 +358,10 @@ def _copy_targets(name, words):  # cp/mv/install/ln write the destination and, w
         dest = srcs.pop()
     return ([dest] + [os.path.join(dest, os.path.basename(s.rstrip("/"))) for s in srcs] if dest else []) + (srcs if name == "mv" else [])
 
-def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of common writers, resolved past any `cd` in the same (sub)shell
-    targets, cwd, outer, heredoc = [], os.getcwd(), [], None
-    at = lambda w: os.path.join(cwd, os.path.expandvars(os.path.expanduser(w)))
+def _bash_fenced(cmd):  # lightweight, fail-closed: redirect targets and the file operands of common writers, resolved against every dir a `cd` may have left the shell in
+    targets, cwds = [], {os.getcwd()}
+    at = lambda w: [os.path.normpath(os.path.join(c, os.path.expandvars(os.path.expanduser(w)))) for c in cwds]
     for line in cmd.splitlines():
-        if heredoc is not None:
-            heredoc = None if line.strip() == heredoc else heredoc
-            continue
         try:
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
             lex.whitespace_split = True
@@ -381,24 +378,15 @@ def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of
             name = os.path.basename(words[0]) if words else ""
             args = [w for w in words[1:] if not w.startswith("-")]
             if name == "cd":
-                cwd = at(args[0] if args else "~")
-            elif name in _BASH_WRITERS:
-                targets += map(at, args)
+                cwds |= set(at(args[0] if args else "~"))
+            elif name in _BASH_WRITERS or (name in ("sed", "perl") and any(w.startswith("-i") or w.startswith("--in-place") for w in words)):
+                targets += [q for w in args for q in at(w)]
             elif name in ("cp", "mv", "install", "ln"):
-                targets += map(at, _copy_targets(name, words))
-            elif name in ("sed", "perl") and any(w.startswith("-i") or w.startswith("--in-place") for w in words):
-                targets += map(at, args)
+                targets += [q for w in _copy_targets(name, words) for q in at(w)]
             elif name == "dd":
-                targets += [at(w[3:]) for w in args if w.startswith("of=")]
+                targets += [q for w in args if w.startswith("of=") for q in at(w[3:])]
             if ">" in t and i + 1 < len(toks):
-                targets.append(at(toks[i + 1]))
-            if t.endswith("<<") and not t.endswith("<<<") and i + 1 < len(toks):
-                heredoc = toks[i + 1].lstrip("-")
-            for ch in t:
-                if ch == "(":
-                    outer.append(cwd)
-                elif ch == ")" and outer:
-                    cwd = outer.pop()
+                targets += at(toks[i + 1])
             words = []
     return next((err for t in targets for g in (glob.glob(t) or [t]) if (err := _fenced(g))), None)
 
