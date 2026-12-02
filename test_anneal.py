@@ -1,6 +1,7 @@
 """Unit tests for Phase 2 behavioural annealing writer (opt/anneal.py + agent.py hooks)."""
 import importlib.util
 import json
+import math
 import pathlib
 import subprocess
 import sys
@@ -154,13 +155,13 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         }))
         anneal.run_pass(self.primary)
 
-        # Survive challenges -> inertia & emergent pace layer rise (five decisive wins carry x below -3 bits: one survival)
+        # Survive challenges -> inertia & emergent pace layer rise (each decisive win banks its 0.74 bits as inertia)
         for i in range(35):
             _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": 0.8, "regime": "P", "ts": t0 + 1 + i})
         anneal.run_pass(self.primary)
         u1 = _units(self.primary)["u1"]
-        self.assertGreaterEqual(anneal.inertia(u1), 7.0)
-        self.assertAlmostEqual(anneal.pace_layer(u1), 3.0, places=2)
+        self.assertGreaterEqual(anneal.inertia(u1), 25.0)
+        self.assertAlmostEqual(anneal.pace_layer(u1), 4.74, places=2)
 
         # Surprise raises attention regardless of high inertia (decoupled attention vs inertia)
         _append_event(self.primary, {"kind": "surprisal", "unit_id": "u1", "weight": 5.0, "ts": t0 + 20})
@@ -487,7 +488,7 @@ class UnifiedLedgerTests(unittest.TestCase):
         self.assertIsNone(self.law.settle(ledger, "wake:y", 0.0)["turn"])  # 0.585 bits, under the 1-bit bar
         self.law.choose(ledger, "wake:y", I=0.0)
         self.assertEqual(self.law.settle(ledger, "wake:y", 0.0)["turn"], "switch")
-        self.assertEqual((ledger["wake:y"]["state"], ledger["wake:y"]["I"], ledger["wake:y"]["x"]), ("rest", 1.0, 0.0))
+        self.assertEqual((ledger["wake:y"]["state"], round(ledger["wake:y"]["I"], 3), ledger["wake:y"]["x"]), ("rest", 1.17, 0.0))
 
 
 class OneElementEngineTests(unittest.TestCase):
@@ -573,7 +574,8 @@ class OneElementEngineTests(unittest.TestCase):
         self.law.element(L, "unit:soft", I=0.0)
         self.law.element(L, "unit:hard", I=100.0)
         self.assertEqual((losses("unit:soft"), losses("unit:hard")), (6, 19))  # 3 bits vs 3 + log2(101) bits
-        self.assertEqual((L["unit:hard"]["state"], self.law.inertia(L["unit:hard"])), ("rest", 101.0))
+        self.assertEqual(L["unit:hard"]["state"], "rest")
+        self.assertAlmostEqual(self.law.inertia(L["unit:hard"]), 19 * math.log2(1.45))  # the 10.2 bits that won, not 101
         self.law.element(L, "wake:fence", I=100.0, state="rest")
         self.assertEqual(self.law.choose(L, "wake:fence", bounded=False), "act")  # a fence never runs its reverse
 
@@ -599,15 +601,15 @@ class OneElementEngineTests(unittest.TestCase):
                 break
         self.assertEqual((u["granularity"], u["state"], i), ("coarse", "rest", 11))  # 12 losses clear 3 + log2(9) bits
         before = anneal.inertia(u)
-        self.assertGreater(before, anneal.OWNER_START_INERTIA)
+        self.assertLess(before, anneal.OWNER_START_INERTIA)  # the coarse form holds only the 6.7 bits that carried it in
         for i in range(5):
             _append_event(self.primary, {"kind": "blob_lookup", "hash": u["archive_ref"], "ts": 30.0 + i})
-        self.assertEqual(anneal.run_pass(self.primary)["reexpanded"], 0)  # five lookups: 2.9 bits < log2(1 + 9)
+        self.assertEqual(anneal.run_pass(self.primary)["reexpanded"], 0)  # five lookups: 2.9 bits < log2(1 + 6.7)
         _append_event(self.primary, {"kind": "blob_lookup", "hash": u["archive_ref"], "ts": 36.0})
         self.assertEqual(anneal.run_pass(self.primary)["reexpanded"], 1)
         u = _units(self.primary)["u"]
         self.assertEqual((u["granularity"], u["state"], u["text"]), ("fine", "act", text))
-        self.assertGreater(anneal.inertia(u), before)
+        self.assertAlmostEqual(anneal.inertia(u), 6 * math.log2(1.5))  # the fine form returns holding the six lookups' bits
 
     # 2. Escalation is an escalate:<kind> element, not a cooldown
     def test_escalations_the_owner_ignores_are_held_and_answered_ones_keep_firing(self):
@@ -622,13 +624,29 @@ class OneElementEngineTests(unittest.TestCase):
         (self.primary / "triggers" / "escalate-deploy.json").unlink()  # delivered
         self._say(("user", "[telegram 5] got it, topping up now"))
         self.assertTrue(self._escalate("deploy").startswith("created"))
-        self.assertEqual((self._ledger()["escalate:deploy"]["I"], self._ledger()["escalate:deploy"]["x"]), (8.0, -1.0))
+        self.assertEqual((self._ledger()["escalate:deploy"]["I"], self._ledger()["escalate:deploy"]["x"]), (9.0, 0.0))
         (self.primary / "triggers" / "escalate-deploy.json").unlink()
         self._say(("user", "[telegram 6] stop pinging me about deploys"))
         self._escalate("deploy")
-        self.assertEqual(round(self._ledger()["escalate:deploy"]["x"], 3), -0.415)  # one answered, one corrected
+        self.assertEqual(round(self._ledger()["escalate:deploy"]["x"], 3), 0.585)  # one answered (banked), one corrected
         events = [json.loads(l) for l in (self.primary / "anneal" / "events.jsonl").read_text().splitlines()]
         self.assertIn("escalate_held", {e["kind"] for e in events})
+
+    def test_crack3_a_censored_rest_still_probes_its_reverse_and_recovers(self):
+        results = [self._escalate(f"runway{i}") for i in range(12)]  # the owner went quiet: the kind is held
+        self.assertTrue(any(r.startswith("held:") for r in results))
+        sent = 0
+        for i in range(300):  # the owner is back and answers every alert that reaches them, but cannot answer a held one
+            r = self._escalate(f"runway{100 + i}")
+            if r.startswith("created"):
+                sent += 1
+                next((self.primary / "triggers").glob("escalate-runway*.json")).unlink()
+                self._say(("user", f"[telegram {i}] on it, thanks"))
+            else:
+                self._say(("user", f"[telegram {i}] morning"))  # chatter after a held alert is no evidence for rest
+        el = self._ledger()["escalate:runway"]
+        self.assertEqual(el["state"], "act")
+        self.assertGreater(sent, 100)
 
     # 3. Owner feedback is the external anchor for outward replies
     def test_owner_verdict_detects_corrections_and_moves_on(self):
@@ -665,8 +683,71 @@ class OneElementEngineTests(unittest.TestCase):
         self._say(("user", "[telegram 3] great, now book the meeting"))
         self._digest(1300.0)
         el = self._ledger()["wake:outward_reply"]
-        self.assertEqual((el["I"], el["x"]), (8.0, -1.0))
+        self.assertEqual((el["I"], el["x"]), (9.0, 0.0))
         self.assertNotIn("open", el)
+
+
+class SurprisalInertiaCrackTests(unittest.TestCase):
+    """Falsification tests for the (state, I, x) law: each fails on the law that inherits inertia, banks credit below zero, or freezes censored rests."""
+
+    def setUp(self):
+        self.law = _load_mod("anneal_crack_law", "opt/anneal.py")
+
+    def _losses_to_flip(self, L, key, v=0.0, arm="act", bits=8, limit=200):
+        for n in range(1, limit):
+            if self.law.settle(L, key, v, arm=arm, bits=bits)["turn"] == "switch":
+                return n
+        return None
+
+    def test_crack1_a_flipped_state_holds_only_the_evidence_that_carried_it_in(self):
+        L = {}
+        self.law.element(L, "unit:hard", I=100.0)
+        self.assertEqual(self._losses_to_flip(L, "unit:hard", bits=3), 17)  # 3 + log2(101) bits against a hardened state
+        self.assertEqual(L["unit:hard"]["state"], "rest")
+        self.assertAlmostEqual(self.law.inertia(L["unit:hard"]), 17 * math.log2(1.5))  # 9.9 bits won, not 101 inherited
+        self.assertEqual(self._losses_to_flip(L, "unit:hard", arm="rest", bits=3), 12)  # a wrong flip is undone at 3 + log2(10.9)
+
+    def test_crack2_credit_never_delays_change_detection(self):
+        fresh, banked = {}, {}
+        self.law.element(fresh, "unit:u", I=0.0)
+        self.law.element(banked, "unit:u", I=0.0)
+        for _ in range(7):
+            self.law.settle(banked, "unit:u", 1.0, arm="act", bits=8)  # seven clear wins just before the world shifts
+        self.assertGreaterEqual(banked["unit:u"]["x"], 0.0)  # heat never goes below zero: credit is inertia, not a hole
+        self.assertGreater(self.law.inertia(banked["unit:u"]), 6.9)
+        lag = self._losses_to_flip(banked, "unit:u") - self._losses_to_flip(fresh, "unit:u")
+        self.assertLessEqual(lag, 5)  # heat climbs from the first loss: only log2(1 + 7) = 3 bits of inertia, no 7-bit hole
+
+    def test_ville_bound_per_challenge_after_flips_and_reflection(self):
+        import random
+        rng, flips, bound = random.Random(5), 0, 0.0
+        for _ in range(500):
+            L = {}
+            self.law.element(L, "wake:null", I=0.0)
+            for _ in range(200):  # a fair coin is a null: E[2^l] = 1, so 2^x is a martingale within each challenge
+                I = self.law.inertia(L["wake:null"])
+                turn = self.law.settle(L, "wake:null", float(rng.random() < 0.5), arm=L["wake:null"]["state"], bits=3)["turn"]
+                bound += 2 ** -3 / (1 + I) if turn else 0.0
+                flips += turn == "switch"
+        self.assertLessEqual(flips, bound)  # Ville: each challenge flips a null state with probability <= 2^-b / (1 + I)
+
+    def test_null_and_good_candidates_keep_their_error_rates(self):
+        import random
+        rng = random.Random(9)
+        def run(mean):
+            L = {}
+            self.law.element(L, "edit:c", I=0.0, state="rest", bits=3)
+            for _ in range(400):
+                res = self.law.settle(L, "edit:c", (1.0 + max(-1.0, min(1.0, rng.gauss(mean, 0.4)))) / 2.0, arm="act")
+                if res["turn"] == "switch":
+                    return "accepted"
+                if res["turn"] == "survive" and self.law.inertia(L["edit:c"]) >= 3:
+                    return "rejected"
+            return "testing"
+        null = [run(0.0) for _ in range(1000)]
+        good = [run(0.3) for _ in range(300)]
+        self.assertLessEqual(null.count("accepted") / 1000, 2 ** -3)
+        self.assertGreaterEqual(good.count("accepted") / 300, 0.98)
 
 
 if __name__ == "__main__":

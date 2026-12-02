@@ -52,11 +52,11 @@ def run(args):
         rows = _messages(primary)
         if op := (ledger.get(key) or {}).get("open"):
             verdict = law.owner_verdict(rows[int(op.get("lines", 0)):])
-            if op["arm"] == "act" or verdict:
+            if op["arm"] == "act" or verdict == "corrected":
                 law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
             else:
-                ledger[key].pop("open")  # nobody was asked to answer a held alert: silence carries no evidence
-        arm = law.choose(ledger, key, ctx={"ts": time.time(), "lines": len(rows)})
+                ledger[key].pop("open")  # nobody was asked to answer a held alert: only a correction is evidence
+        arm = law.choose(ledger, key, ctx={"ts": time.time(), "lines": len(rows)}, censored=True)
     if arm == "rest":
         agent._log_anneal_event("escalate_held", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
         return f"held: the owner has not been answering '{key[9:]}' escalations; NUDGE the primary or wait for the owner to speak"
