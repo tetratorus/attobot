@@ -495,7 +495,7 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
         return law.settle(ledger, key, 1.0 - cost / 2.0 if paid else 0.0)  # v = (1 + d)/2: a resolved deviation beats a reverse left at 0 by d = 1 - cost
     if anchored:
         return None if verdict is None else law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
-    if errors_now or (sig in present and not active):  # stuck: the deviation outlived a slice the primary never finished
+    if errors_now or (sig in present and (pressure or not active)):  # pressure is the cost itself; else stuck: it outlived a slice the primary never finished
         return law.settle(ledger, key, 0.0)
     return law.settle(ledger, key, 1.0) if active else None  # moved on: its own detector re-firing on new work is no outcome
 
