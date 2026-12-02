@@ -42,6 +42,13 @@ def oracle(digest, tail, looping):
     return looping, 3, 0
 
 
+def _materiality(arguments):
+    try:
+        return (json.loads(arguments) or {}).get("materiality")
+    except (ValueError, AttributeError):
+        return None
+
+
 def deepseek(model="deepseek-chat"):
     key, soul = os.environ["DEEPSEEK_API_KEY"], (ROOT / "opt/subconscious/SOUL.md").read_text()
     nudge = {"type": "function", "function": {"name": "NUDGE", "description": "Send the primary a corrective nudge. Only for a verified, material deviation.",
@@ -64,13 +71,17 @@ def deepseek(model="deepseek-chat"):
                     raise
                 time.sleep(5 * (attempt + 1))
         calls = res["choices"][0]["message"].get("tool_calls") or []
-        acted = any(c["function"]["name"] == "NUDGE" and "loop_break" in c["function"]["arguments"] for c in calls)
-        return acted, 1 + len(calls), int(res.get("usage", {}).get("total_tokens", 0))
+        acted = any(c["function"]["name"] == "NUDGE" and _materiality(c["function"]["arguments"]) == "loop_break" for c in calls)
+        return acted, 2 if calls else 1, int(res.get("usage", {}).get("total_tokens", 0))  # one reply, plus one after its tool results
     return watch
 
 
-def _frozen(law, state):
-    """The same law with every flip frozen: occasions open and settle, state, inertia and heat never move."""
+KEY = "wake:tool_loop"
+
+
+def _frozen(law, pinned):
+    """The same law with every flip frozen: occasions open and settle, state, inertia and heat never move.
+    The benchmark's element is pinned to `pinned`; every other element keeps its authored prior."""
     f = types.ModuleType("frozen_law")
     f.__dict__.update(law.__dict__)
 
@@ -81,9 +92,8 @@ def _frozen(law, state):
         el.update(keep)
         return res
 
-    def choose(ledger, key, I=law.OWNER_START_INERTIA, state_=None, *a, **k):
-        k.pop("state", None)
-        return law.choose(ledger, key, I, state or "act", *a, **k)
+    def choose(ledger, key, I=law.OWNER_START_INERTIA, state="act", *a, **k):
+        return law.choose(ledger, key, I, pinned if key == KEY else state, *a, **k)
     f.settle, f.choose = settle, choose
     return f
 
@@ -98,7 +108,7 @@ def run(arm, watcher=oracle, repo=ROOT, steps=(40, 40), t0=1000.0):
     P, S = d / "agent", d / "subconscious"
     (P / "anneal").mkdir(parents=True)
     S.mkdir()
-    out = {"arm": arm, "A_wakes": 0, "B_wakes": 0, "A_turns": 0, "B_turns": 0, "A_tokens": 0, "B_tokens": 0, "B_missed": 0, "B_caught": 0, "flips": []}
+    out = {"arm": arm, "dir": str(d), "A_wakes": 0, "B_wakes": 0, "A_turns": 0, "B_turns": 0, "A_tokens": 0, "B_tokens": 0, "B_missed": 0, "B_caught": 0, "flips": []}
     looping, t, tail = False, t0, []
 
     def append(path, rows):
@@ -114,10 +124,10 @@ def run(arm, watcher=oracle, repo=ROOT, steps=(40, 40), t0=1000.0):
         append(P / "messages.jsonl", rows)
         tail = (tail + rows)[-12:]
         digest = sd.compute_digest(str(P), str(S / ".surprisal_state.json"), now=t)
-        el = json.loads((P / "anneal" / "ledger.json").read_text()).get("wake:tool_loop", {})
+        el = json.loads((P / "anneal" / "ledger.json").read_text()).get(KEY, {})
         if el and (not out["flips"] or out["flips"][-1][1] != el["state"]):
             out["flips"].append((step, el["state"]))
-        if digest:
+        if digest and el.get("open", {}).get("ts") == t and el["open"].get("arm") == "act":  # this detector woke; others are not the experiment
             acted, turns, tokens = watcher(digest, tail, looping and ph == "B")
             out[ph + "_wakes"] += 1
             out[ph + "_turns"] += turns

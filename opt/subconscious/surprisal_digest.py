@@ -439,9 +439,16 @@ def _load_law():
     raise ImportError("opt/anneal.py not found")
 
 
-def _finished(rows):
-    """(the primary finished a turn in this slice, the slice ends mid-turn)."""
-    ends = [m.get("role") == "assistant" and not m.get("tool_calls") for m in rows if isinstance(m, dict) and m.get("role") in ("assistant", "tool")]
+def _finished(raw_lines):
+    """(the primary finished a turn in this slice, the slice ends mid-turn), over the unfiltered slice: its reply to a nudge counts."""
+    ends = []
+    for line in raw_lines:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(m, dict) and m.get("role") in ("assistant", "tool"):
+            ends.append(m.get("role") == "assistant" and not m.get("tool_calls"))
     return any(ends), bool(ends) and not ends[-1]
 
 
@@ -495,7 +502,7 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
         return law.settle(ledger, key, d=1.0 - cost if paid else -1.0)  # (1 - cost) - 0: it beat a reverse that leaves the deviation standing for free
     if anchored:
         return None if verdict is None else law.settle(ledger, key, d=1.0 if verdict == "confirmed" else -1.0)
-    if errors_now or (sig in present and not active):  # stuck: the deviation outlived a slice the primary never finished
+    if errors_now or (sig in present and (pressure or not active)):  # pressure is the cost itself; else stuck: it outlived a slice the primary never finished
         return law.settle(ledger, key, d=-1.0)
     return law.settle(ledger, key, d=1.0) if active else None  # moved on: its own detector re-firing on new work is no outcome
 
@@ -589,7 +596,7 @@ def compute_digest(
     marked = set(re.findall(r"lines stashed to \[stash ([0-9a-f]+)\]", msg_path.read_text(errors="replace"))) if msg_path.exists() else set()
     stashed = {h: (blobs / h).stat().st_mtime for h in marked if (blobs / h).is_file()}
     settled, woke = [], []
-    finished, stuck = _finished(rows)
+    finished, stuck = _finished(raw_msg_lines)
     ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns, "stuck": stuck}
     with law.ledger(primary) as ledger:
         for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
