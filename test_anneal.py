@@ -458,6 +458,16 @@ class UnifiedLedgerTests(unittest.TestCase):
             res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, ev, 0, 1, flying=flying)
             self.assertEqual(res and res["v"], want, flying)
 
+    def test_only_a_delivered_stash_directive_is_in_flight(self):
+        with tempfile.TemporaryDirectory() as d:
+            quote = "[trigger subconscious-stash] STASH_MESSAGE: 1 30"
+            rows = [{"role": "assistant", "content": f"I saw {quote}"}, {"role": "tool", "content": quote}]
+            (pathlib.Path(d) / "messages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(self.law.in_flight(d), set())
+            with open(pathlib.Path(d) / "messages.jsonl", "a") as f:
+                f.write(json.dumps({"role": "user", "content": f"<system-message>{quote}</system-message>"}) + "\n")
+            self.assertEqual(self.law.in_flight(d), {"subconscious-stash"})
+
     def test_owner_verdict_settles_even_while_the_act_is_queued(self):
         sd = _load_mod("sd_verdict_flight", "opt/subconscious/surprisal_digest.py")
         law, ledger = sd._load_law(), {}

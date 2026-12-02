@@ -52,9 +52,16 @@ def in_flight(primary):
         except (OSError, ValueError, AttributeError):
             continue
     try:
-        names += re.findall(r"\[trigger ([^\]\s]+)\] STASH_MESSAGE:", (primary / "messages.jsonl").read_text(errors="replace"))
+        rows = [ln for ln in (primary / "messages.jsonl").read_text(errors="replace").splitlines() if "STASH_MESSAGE:" in ln]
     except OSError:
-        pass
+        rows = []
+    for ln in rows:  # a delivered directive, never a quote of one in a reply or tool output
+        try:
+            m = json.loads(ln)
+            hit = m.get("role") == "user" and re.match(r"(?:<system-message>)?\s*\[trigger ([^\]\s]+)\]\s*STASH_MESSAGE:", str(m.get("content") or ""))
+        except (ValueError, AttributeError):
+            continue
+        names += [hit.group(1)] if hit else []
     return {n for n in names if n.startswith(("subconscious-", "escalate-"))}
 
 def _read_json(path, default):
