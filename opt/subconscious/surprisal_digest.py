@@ -439,6 +439,19 @@ def _load_law():
     raise ImportError("opt/anneal.py not found")
 
 
+def _finished(raw_lines):
+    """(the primary finished a turn in this slice, the slice ends mid-turn), over the unfiltered slice: its reply to a nudge counts."""
+    ends = []
+    for line in raw_lines:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(m, dict) and m.get("role") in ("assistant", "tool"):
+            ends.append(m.get("role") == "assistant" and not m.get("tool_calls"))
+    return any(ends), bool(ends) and not ends[-1]
+
+
 def _assistant_count(rows):
     return sum(1 for m in rows if isinstance(m, dict) and m.get("role") == "assistant")
 
@@ -458,7 +471,7 @@ def _watcher_state(subc_dir):
     return _assistant_count(rows), idle
 
 
-def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None, flying=(), stashed=None):
+def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None, flying=(), stashed=None, stuck=False):
     sig = key.split(":", 1)[1]
     anchored, pressure = sig in OWNER_ANCHORED, sig in ANSWERS["prune"]
 
@@ -484,16 +497,14 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
             if sig not in present:
                 op["relieved"] = True
                 return pending()
-            return law.settle(ledger, key, 1.0 - cost)
-        paid = verdict == "confirmed" if anchored else sig not in present
-        return law.settle(ledger, key, 1.0 - cost if paid else 0.0)
+            return law.settle(ledger, key, 1.0 - cost / 2.0)
+        paid = verdict == "confirmed" if anchored else sig not in present or (op.get("stuck") and active)  # gone, or the stuck primary it answered moved on
+        return law.settle(ledger, key, 1.0 - cost / 2.0 if paid else 0.0)  # v = (1 + d)/2: a resolved deviation beats a reverse left at 0 by d = 1 - cost
     if anchored:
         return None if verdict is None else law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
-    if sig in present or errors_now:
+    if errors_now or (sig in present and (pressure or stuck or not active)):  # pressure is the cost itself; else stuck: the slice ends mid-turn, or the primary never finished a turn
         return law.settle(ledger, key, 0.0)
-    if active:
-        return law.settle(ledger, key, 1.0)
-    return None
+    return law.settle(ledger, key, 1.0) if active else None  # moved on: its own detector re-firing on new work is no outcome
 
 
 def compute_digest(
@@ -585,10 +596,11 @@ def compute_digest(
     marked = set(re.findall(r"lines stashed to \[stash ([0-9a-f]+)\]", msg_path.read_text(errors="replace"))) if msg_path.exists() else set()
     stashed = {h: (blobs / h).stat().st_mtime for h in marked if (blobs / h).is_file()}
     settled, woke = [], []
-    ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns}
+    finished, stuck = _finished(raw_msg_lines)
+    ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns, "stuck": stuck}
     with law.ledger(primary) as ledger:
         for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns, verdict, flying, stashed)
+            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, finished, grew, events, watcher_turns, primary_turns, verdict, flying, stashed, stuck=stuck)
             if res is not None:
                 settled.append((key, res))
             elif key[5:] in OWNER_ANCHORED and key[5:] in present:
