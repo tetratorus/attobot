@@ -46,13 +46,20 @@ def _write_json(path, data):
     tmp.write_text(json.dumps(data, indent=1) + "\n")
     tmp.replace(path)
 
+def load_ledger(path):
+    data = _read_json(pathlib.Path(path), {})
+    for el in data.values():
+        if isinstance(el, dict) and "act" in el:
+            el.update({x: {**_arm(), **(el.get(x) or {})} for x in ("act", "rest")})
+    return data
+
 @contextlib.contextmanager
 def ledger(agent_dir):
     d = pathlib.Path(agent_dir) / "anneal"
     d.mkdir(parents=True, exist_ok=True)
     with open(d / ".lock", "a") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
-        data = _read_json(d / "ledger.json", {})
+        data = load_ledger(d / "ledger.json")
         yield data
         _write_json(d / "ledger.json", data)
 
@@ -120,6 +127,11 @@ def settle(ledger, key, v, arm=None, base=None, bits=None):
     elif turn and x != ship:
         el[x] = _arm()
     return {**op, "v": round(v, 3), "turn": turn}
+
+def save_ledger(path, data):
+    _write_json(pathlib.Path(path), data)
+
+ledger_choose, ledger_settle, ledger_mean = choose, settle, mean  # for digests copied before the one-element engine
 
 def _duel(ledger, key, z, arm, bits=None):
     return settle(ledger, key, (1.0 + z) / 2.0, arm=arm, base=(1.0 - z) / 2.0, bits=bits)
@@ -427,6 +439,8 @@ def _adopt_legacy(adir, L, stats):
     anneal_dir = adir / "anneal"
     if any(k.startswith(("unit:", "edit:")) for k in L):
         return
+    old = _read_json(anneal_dir / "edits.json", {}) or {}
+    L["_events_offset"] = int(old.get("events_offset", 0))
     for uid, u in (_read_json(anneal_dir / "units.json", {}) or {}).items():
         if isinstance(u, dict) and u.get("text"):
             _make_unit(L, uid, u["text"], u.get("scope"), u.get("inertia", 0.0), u.get("granularity", "fine"), u.get("archive_ref"),
@@ -434,7 +448,7 @@ def _adopt_legacy(adir, L, stats):
                 {k: u[k] for k in ("mnemonic_failures", "reexpandable", "updated_at") if k in u})
             for _ in range(int(u.get("lookups") or 0) if u.get("archive_ref") else 0):
                 _handle_blob_lookup(adir, L, {"hash": u["archive_ref"], "ts": u.get("updated_at")}, stats)
-    for e in (_read_json(anneal_dir / "edits.json", {}) or {}).get("edits") or []:
+    for e in old.get("edits") or []:
         if isinstance(e, dict) and e.get("id"):
             element(L, f"edit:{e['id']}", prior=(0.0, 0.0), **{k: v for k, v in e.items() if k not in ("act", "rest")})
 
@@ -495,8 +509,8 @@ def run_pass(agent_dir, memory_limit=10000):
             stats["memory_chars"], stats["render_hash"] = len(rendered), rhash
         if any(k.startswith(("unit:", "edit:")) for k in L):
             _write_views(anneal_dir, L)
-        for pfile in consumed:
-            pfile.unlink(missing_ok=True)
+    for pfile in consumed:
+        pfile.unlink(missing_ok=True)
     return stats
 
 if __name__ == "__main__":
