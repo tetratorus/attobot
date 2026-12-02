@@ -738,17 +738,31 @@ class SurprisalInertiaCrackTests(unittest.TestCase):
             L = {}
             self.law.element(L, "edit:c", I=0.0, state="rest", bits=3)
             for _ in range(400):
-                res = self.law.settle(L, "edit:c", (1.0 + max(-1.0, min(1.0, rng.gauss(mean, 0.4)))) / 2.0, arm="act")
-                if res["turn"] == "switch":
-                    return "accepted"
-                if res["turn"] == "survive" and self.law.inertia(L["edit:c"]) >= 3:
-                    return "rejected"
+                res = self.law.settle(L, "edit:c", (1.0 + max(-1.0, min(1.0, rng.gauss(mean, 0.4)))) / 2.0, arm="act", trial=True)
+                if res["turn"]:
+                    return "accepted" if res["turn"] == "switch" else "rejected"
             return "testing"
         null = [run(0.0) for _ in range(1000)]
         good = [run(0.3) for _ in range(300)]
         self.assertLessEqual(null.count("accepted") / 1000, 2 ** -3)
         self.assertGreaterEqual(good.count("accepted") / 300, 0.98)
 
+    def test_a_trial_is_walds_sprt_so_each_candidate_keeps_2_to_the_minus_b(self):
+        import random
+        rng, step = random.Random(11), math.log2(1 + 0.778781 / 2)
+        for _ in range(300):  # path by path, a trial decides exactly as the unreflected walk hitting +b or -b first
+            L, S, sprt = {}, 0.0, None
+            self.law.element(L, "edit:c", I=0.0, state="rest", bits=8)
+            for _ in range(2000):
+                up = rng.random() < 0.5
+                S += step if up else math.log2(1 - 0.778781 / 2)
+                sprt = "switch" if S > 8 else "survive" if S < -8 else None
+                turn = self.law.settle(L, "edit:c", (1.0 + (0.778781 if up else -0.778781)) / 2.0, arm="act", trial=True)["turn"]
+                self.assertEqual(turn, sprt)
+                if turn:
+                    break
+        # a candidate floored at 0 instead would bank its losses and retry against a bar growing only as log2(1 + I):
+        # at b = 8 these equiprobable null scores then pass about 0.52% of candidates, above 2^-8 = 0.39%
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,8 @@ reverse `rest` (doing nothing, or the coarser form), with inertia I (bits of evi
 heat x >= 0 (log2 evidence since it last led that the reverse beats it), kept in agent/anneal/ledger.json.
 choose runs the current state (a fence always acts; a censored rest probes its reverse); settle scores it.
 Past bits + log2(1 + I) the reverse takes over holding only the x bits that carried it in (the dead
-state's I is dropped); heat that would drop below 0 is survived evidence and moves into I. MEMORY.md renders live units' text only.
+state's I is dropped); heat that would drop below 0 is survived evidence and moves into I. A trial (an edit) ends at its
+first survived challenge, so its heat floors at -bits instead: Wald's SPRT. MEMORY.md renders live units' text only.
 """
 import contextlib, fcntl, hashlib, json, math, pathlib, re, sys, time
 
@@ -89,8 +90,9 @@ def choose(ledger, key, I=OWNER_START_INERTIA, state="act", bounded=True, ctx=No
     el["open"] = {"arm": arm, **(ctx or {})}
     return arm
 
-def settle(ledger, key, v, arm=None, bits=None):
-    """Score the arm that ran (default: the open occasion) at value v in [0, 1], its reverse at 1 - v."""
+def settle(ledger, key, v, arm=None, bits=None, trial=False):
+    """Score the arm that ran (default: the open occasion) at value v in [0, 1], its reverse at 1 - v.
+    A trial (an edit) ends at its first survived challenge, so its heat floors at -bits (Wald) instead of 0 (Page)."""
     el = ledger.get(key) or {}
     op = el.pop("open", None) if arm is None else {"arm": arm}
     if not op or "state" not in el:
@@ -100,7 +102,7 @@ def settle(ledger, key, v, arm=None, bits=None):
     bits, j = float(el.get("bits", FREE_BITS) if bits is None else bits), int(el.get("j", 0))
     el["x"] = float(el.get("x", 0.0)) + math.log2(1.0 + z / 2.0)
     turn = ("switch" if el["x"] > bits + math.log2((j + 1) * (j + 2) / 2.0 * (1.0 + el["I"]))
-            else "survive" if el["x"] < 0.0 else None)
+            else "survive" if el["x"] < (-bits if trial else 0.0) else None)
     if turn == "switch":
         el.update(state="rest" if el["state"] == "act" else "act", I=el["x"], x=0.0, n=0)
     elif turn:
@@ -336,10 +338,10 @@ def _handle_observation(agent_dir, L, ev, stats):
             e.setdefault("seen_occasions", []).append(occ)
         old_len = len(_unit(L, e.get("target"))["text"]) if _unit(L, e.get("target")) else 0
         zp = _norm_z(z, (0 if e["op"] == "delete" else len(e.get("diff", ""))) - (old_len if e["op"] != "add" else 0))
-        turn = settle(L, f"edit:{edit_id}", (1.0 + zp) / 2.0, arm="act")["turn"]
+        turn = settle(L, f"edit:{edit_id}", (1.0 + zp) / 2.0, arm="act", trial=True)["turn"]
         if turn == "switch":
             _accept(agent_dir, L, e, stats, ts)
-        elif turn == "survive" and e["I"] >= float(e.get("bits", FREE_BITS)):
+        elif turn == "survive":
             e["status"] = "rejected"
             stats["rejected"] += 1
     elif u := _unit(L, ev.get("unit_id")):
