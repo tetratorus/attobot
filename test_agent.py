@@ -618,6 +618,14 @@ time.sleep(60)
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in idle_msgs))
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
 
+        # 1b. Heartbeat trigger and its long tool-free reply landing in separate scans must still stay silent
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "<system-message>[trigger heartbeat] check</system-message>"}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1020.0), "")
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "Checked everything on heartbeat and nothing needs attention."}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1040.0), "")
+
         # 2. Quiet substantive outward reply (no errors/loops) wakes subc with outward_reply
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "user", "content": "[telegram 11] What is our enterprise price?"}) + "\n")

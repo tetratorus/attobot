@@ -163,7 +163,38 @@ def _adaptive_threshold(events, current_msg_lines, base_threshold, now=None):
     }
 
 
-def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=None, prev_tool_run=0, last_tg_reply_ts=0.0):
+def _tail_turn_state(raw_lines, prev_user_sys=False, prev_had_tool=False):
+    user_sys = bool(prev_user_sys)
+    had_tool = bool(prev_had_tool)
+    for line in raw_lines:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "user":
+            content = m.get("content") if isinstance(m.get("content"), str) else ""
+            user_sys = bool(SYS_MSG_RE.fullmatch(content))
+            had_tool = False
+        elif role == "tool" or (role == "assistant" and m.get("tool_calls")):
+            had_tool = True
+    return user_sys, had_tool
+
+
+def _compute_signals(
+    kept_msgs,
+    life_lines,
+    primary,
+    events,
+    now,
+    prev_tool_sig=None,
+    prev_tool_run=0,
+    last_tg_reply_ts=0.0,
+    prev_user_sys=False,
+    prev_had_tool=False,
+):
     signals = []
     score = 0.0
     high_priority = False
@@ -189,8 +220,8 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
     peer_mails = 0
     high_stakes = []
 
-    last_user_sys = False
-    had_tool_since_user = False
+    last_user_sys = bool(prev_user_sys)
+    had_tool_since_user = bool(prev_had_tool)
 
     for _, m in kept_msgs:
         role = m.get("role")
@@ -412,6 +443,9 @@ def compute_digest(
             else:
                 pending_wake = True
 
+    prev_user_sys = bool(state.get("last_user_sys", False))
+    prev_had_tool = bool(state.get("had_tool_since_user", False))
+    new_user_sys, new_had_tool = _tail_turn_state(raw_msg_lines, prev_user_sys, prev_had_tool)
     kept_msgs = _filter_messages(raw_msg_lines, start_line)
     current_msg_lines = start_line + len(raw_msg_lines) - 1
     threshold, nudge_stats = _adaptive_threshold(events, current_msg_lines, base_threshold, now=now)
@@ -424,6 +458,8 @@ def compute_digest(
         prev_tool_sig=state.get("last_tool_sig"),
         prev_tool_run=state.get("last_tool_run", 0),
         last_tg_reply_ts=state.get("last_tg_reply_ts", 0.0),
+        prev_user_sys=prev_user_sys,
+        prev_had_tool=prev_had_tool,
     )
 
     def save_state(new_state):
@@ -442,6 +478,8 @@ def compute_digest(
         "last_tool_sig": last_tool_sig,
         "last_tool_run": last_tool_run,
         "last_tg_reply_ts": last_tg_reply_ts,
+        "last_user_sys": new_user_sys,
+        "had_tool_since_user": new_had_tool,
     }
 
     # High-priority signals cannot be silenced by accumulated nudge-cost penalties
