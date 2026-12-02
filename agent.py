@@ -649,23 +649,7 @@ def _stash_directive_arg(content):
     return tail.strip()
 
 def _exec_stash_directive(arg):
-    path = f"{AGENT_DIR}/messages.jsonl"
-    directive = lambda m: m.get("role") == "user" and _stash_directive_arg(m.get("content") or "") is not None
-    with _message_file(path) as f:
-        n = len(f.read().splitlines())
-    p = arg.split() if arg else []
-    try:  # the directive leaves in its stash's own rewrite: in flight until then, never replayed after
-        if arg == "all" and n > 1:
-            stash_messages({"start": 1, "end": n}, drop=directive)
-        elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-            stash_messages({"start": int(p[0]), "end": int(p[1])}, drop=directive)
-        else:
-            stash_messages({}, drop=directive)
-    finally:  # a stash that did not land leaves nothing to replay either
-        with _message_file(path) as f:
-            msgs = [json.loads(ln) for ln in f.read().splitlines()]
-            _rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in msgs if not directive(m)))
-    life(f"[stash directive] {arg or 'default'}")
+    _x().exec_stash_directive(arg)
 
 # ---------- main loop ----------
 
