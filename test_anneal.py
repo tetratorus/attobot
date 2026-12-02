@@ -551,8 +551,23 @@ class OneElementEngineTests(unittest.TestCase):
         for key, el in ledger.items():
             if ":" in key:
                 self.assertEqual({k: sorted(el[k]) for k in ("act", "rest")}, {k: ["down", "l", "up", "w"] for k in ("act", "rest")}, key)
-        self.assertFalse((self.primary / "anneal" / "units.json").exists() or (self.primary / "anneal" / "edits.json").exists())
+        view = self.primary / "anneal" / "units.json"  # older readers get a view; the ledger stays the one store
+        self.assertEqual(set(json.loads(view.read_text())), {k[5:] for k in ledger if k.startswith("unit:")})
+        view.write_text("{}")
+        anneal.run_pass(self.primary)
+        self.assertLessEqual(ledger.keys(), self._ledger().keys())
         self.assertEqual((self.primary / "MEMORY.md").read_text(), "- Keep replies short.\n")
+
+    def test_older_units_and_edits_files_are_adopted_into_the_ledger(self):
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "units.json").write_text(json.dumps({"u1": {"text": "Cite sources.", "inertia": 3.0, "granularity": "fine"}}))
+        (adir / "edits.json").write_text(json.dumps({"edits": [{"id": "e9", "target": "u1", "status": "accepted"}]}))
+        anneal.run_pass(self.primary)
+        ledger = self._ledger()
+        self.assertEqual(anneal.inertia(ledger["unit:u1"]), 3.0)
+        self.assertEqual(ledger["edit:e9"]["status"], "accepted")
+        self.assertIn("- Cite sources.", (self.primary / "MEMORY.md").read_text())
 
     def test_switching_cost_is_hysteresis_and_free_elements_draw(self):
         L = {}
