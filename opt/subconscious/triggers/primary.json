@@ -1,1 +1,1 @@
-{"watch": "agent/messages.jsonl", "repeat_s": 60, "cmd": "python3 $([ -f subconscious/surprisal_digest.py ] && echo subconscious/surprisal_digest.py || echo opt/subconscious/surprisal_digest.py)"}
+{"repeat_s": 60, "cmd": "python3 $([ -f subconscious/surprisal_digest.py ] && echo subconscious/surprisal_digest.py || echo opt/subconscious/surprisal_digest.py)"}
