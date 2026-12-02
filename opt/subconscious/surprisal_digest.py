@@ -7,7 +7,6 @@ surprisal exceeds the adaptive threshold.
 """
 import argparse
 import importlib.util
-import random
 import hashlib
 import json
 import pathlib
@@ -425,6 +424,8 @@ def _answers(e, sig):
 # Author priors enter like owner orders (starting inertia, overturned by evidence): every detector is
 # authored as worth a wake, except a reply with no checkable claim, which is authored as not worth one.
 REST_AUTHORED = ("outward_smalltalk",)
+# Outward acts settle on the owner's next word (corrected vs accepted), never on silence.
+OWNER_ANCHORED = ("outward_reply", "outward_smalltalk", "outward_attachment")
 
 
 def _load_law():
@@ -457,22 +458,26 @@ def _watcher_state(subc_dir):
     return _assistant_count(rows), idle
 
 
-def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now):
+def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None):
     sig = key.split(":", 1)[1]
+    anchored = sig in OWNER_ANCHORED
     if op["arm"] == "act":
         acted = any(e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
         if not acted:
-            return law.ledger_settle(ledger, key, 0.0)
-        if not grew:
+            return law.settle(ledger, key, 0.0)
+        if (verdict is None) if anchored else not grew:
             return None
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
         governed = int(op.get("primary_turns", 0)) + primary_turns_now
         cost = spent / float(spent + governed) if spent + governed else 0.0
-        return law.ledger_settle(ledger, key, 0.0 if sig in present else 1.0 - cost)
+        paid = verdict == "confirmed" if anchored else sig not in present
+        return law.settle(ledger, key, 1.0 - cost if paid else 0.0)
+    if anchored:
+        return None if verdict is None else law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
     if sig in present or errors_now:
-        return law.ledger_settle(ledger, key, 0.0)
+        return law.settle(ledger, key, 0.0)
     if active:
-        return law.ledger_settle(ledger, key, 1.0)
+        return law.settle(ledger, key, 1.0)
     return None
 
 
@@ -481,11 +486,9 @@ def compute_digest(
     state_path="subconscious/.surprisal_state.json",
     max_digest_chars=4000,
     now=None,
-    rng=None,
 ):
-    """Detect signatures in the primary's new slice, settle last check's occasions, draw wake vs rest per signal."""
+    """Detect signatures in the primary's new slice, settle last check's occasions, run each signal's current state."""
     now = time.time() if now is None else float(now)
-    rng = rng or random.Random()
     primary = pathlib.Path(primary_dir)
     state_file = pathlib.Path(state_path)
     state = {}
@@ -557,28 +560,26 @@ def compute_digest(
     })
 
     law = _load_law()
-    ledger_path = primary / "anneal" / "ledger.json"
-    ledger = law.load_ledger(ledger_path)
     present = {name for name, _ in signals}
     rows = [m for _, m in kept_msgs]
     primary_turns = _assistant_count(rows)
     errors_now = bool(present & set(ERROR_SIGNALS))
-    settled = []
-    for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns)
-        if res is not None:
-            settled.append((key, res))
-
-    woke = []
+    verdict = law.owner_verdict(rows)
+    settled, woke = [], []
     ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns}
-    for name, detail in signals:
-        key = f"wake:{name}"
-        if (ledger.get(key) or {}).get("open"):
-            continue
-        prior = (0.0, law.OWNER_START_INERTIA) if name in REST_AUTHORED else (law.OWNER_START_INERTIA, 0.0)
-        if law.ledger_choose(ledger, key, prior=prior, bounded=name not in UNBOUNDED_SIGNALS, rng=rng, ctx=ctx) == "act":
-            woke.append((name, detail, (law.ledger_mean(ledger, key), law.ledger_mean(ledger, key, arm="rest"))))
-    law.save_ledger(ledger_path, ledger)
+    with law.ledger(primary) as ledger:
+        for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
+            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns, verdict)
+            if res is not None:
+                settled.append((key, res))
+            elif key[5:] in OWNER_ANCHORED and key[5:] in present:
+                ledger[key].pop("open")  # a new outward act before the owner spoke: the old one carries no evidence
+        for name, detail in signals:
+            key = f"wake:{name}"
+            if (ledger.get(key) or {}).get("open"):
+                continue
+            if law.choose(ledger, key, state="rest" if name in REST_AUTHORED else "act", bounded=name not in UNBOUNDED_SIGNALS, ctx=ctx) == "act":
+                woke.append((name, detail, (ledger[key]["I"], ledger[key]["x"])))
     for key, res in settled:
         _log(state_file.parent, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
     save_state(state)
@@ -589,10 +590,10 @@ def compute_digest(
     out = [
         f"[surprisal digest] budget={budget} signals={', '.join(n for n, _, _ in woke)}",
         f"Transcript: {current_msg_lines} lines ({new_msg_off} bytes)",
-        "Signals (wake/rest = posterior value of waking vs doing nothing):",
+        "Signals (inertia = challenges waking has survived, heat = log2 evidence that doing nothing beats it):",
     ]
-    for name, detail, (pw, pr) in woke:
-        out.append(f"- {name} (wake={pw:.2f} rest={pr:.2f}): {detail}")
+    for name, detail, (i, x) in woke:
+        out.append(f"- {name} (inertia={i:.0f} heat={x:+.2f}): {detail}")
     if kept_msgs:
         out.append(f"Delta ({len(kept_msgs)} non-idle msgs, lines {kept_msgs[0][0]}-{kept_msgs[-1][0]}):")
         for ln, m in kept_msgs[-20:]:

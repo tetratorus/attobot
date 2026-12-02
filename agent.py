@@ -829,7 +829,7 @@ def _maybe_run_anneal():
         return None
     anneal_dir = pathlib.Path(AGENT_DIR) / "anneal"
     pdir = anneal_dir / "proposals"
-    if not ((pdir.is_dir() and any(pdir.glob("*.json"))) or (anneal_dir / "events.jsonl").exists() or (anneal_dir / "units.json").exists()):
+    if not ((pdir.is_dir() and any(pdir.glob("*.json"))) or (anneal_dir / "events.jsonl").exists() or (anneal_dir / "ledger.json").exists()):
         return None
     anneal_path = pathlib.Path(__file__).resolve().parent / "opt" / "anneal.py"
     if not anneal_path.exists():

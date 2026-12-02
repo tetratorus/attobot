@@ -1,12 +1,13 @@
-"""Escalate: rare, rate-limited operator alert mirrored to Telegram."""
+"""Escalate: operator alert mirrored to Telegram; each kind is an `escalate:<kind>` element settled by the owner."""
 import json
 import pathlib
+import re
 import time
 
 NAME = "ESCALATE"
 DESCRIPTION = (
-    "Fire a rare, rate-limited `escalate-<name>` trigger into the primary's stream AND mirror it "
-    "to the operator's Telegram. Reserved for high-severity, unacknowledged, or irreversible-risk issues."
+    "Fire an `escalate-<name>` trigger into the primary's stream AND mirror it to the operator's Telegram. Kinds the "
+    "owner answers keep firing; ignored or rejected kinds are held. For high-severity or irreversible-risk issues only."
 )
 PARAMETERS = {
     "type": "object",
@@ -19,19 +20,14 @@ PARAMETERS = {
 }
 
 
-def _last_escalate_ts(primary):
-    events = primary / "anneal" / "events.jsonl"
-    if not events.exists():
-        return 0.0
-    last = 0.0
-    for line in events.read_text().splitlines():
+def _messages(primary):
+    path, rows = primary / "messages.jsonl", []
+    for line in path.read_text(errors="replace").splitlines() if path.exists() else []:
         try:
-            ev = json.loads(line)
+            rows.append(json.loads(line))
         except ValueError:
-            continue
-        if ev.get("kind") == "escalate":
-            last = max(last, float(ev.get("ts") or 0.0))
-    return last
+            rows.append({})
+    return rows
 
 
 def run(args):
@@ -48,18 +44,25 @@ def run(args):
     if not name.startswith("escalate-"):
         name = "escalate-" + name
     primary = pathlib.Path(agent.CFG.get("primary_dir", pathlib.Path(agent.AGENT_DIR).resolve().parent / "agent"))
-    cooldown = float(agent.CFG.get("escalate_cooldown_s", 1800))
-    now = time.time()
-    elapsed = now - _last_escalate_ts(primary)
-    if cooldown > 0 and elapsed < cooldown:
-        return f"error: escalation rate-limited ({int(cooldown - elapsed)}s remaining)"
+    if (primary / "triggers" / f"{name}.json").exists():
+        return f"pending: '{name}' has not been delivered yet; wait for it or use another name"
+    law = agent._load_module("_attobot_anneal_law", pathlib.Path(agent.__file__).resolve().parent / "opt" / "anneal.py")
+    key = "escalate:" + (re.sub(r"[-_\d]+$", "", name[len("escalate-"):].lower()) or "alert")
+    with law.ledger(primary) as ledger:
+        rows = _messages(primary)
+        if op := (ledger.get(key) or {}).get("open"):
+            verdict = law.owner_verdict(rows[int(op.get("lines", 0)):])
+            if op["arm"] == "act" or verdict:
+                law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
+            else:
+                ledger[key].pop("open")  # nobody was asked to answer a held alert: silence carries no evidence
+        arm = law.choose(ledger, key, ctx={"ts": time.time(), "lines": len(rows)})
+    if arm == "rest":
+        agent._log_anneal_event("escalate_held", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
+        return f"held: the owner has not been answering '{key[9:]}' escalations; NUDGE the primary or wait for the owner to speak"
     tdir = primary / "triggers"
     tdir.mkdir(parents=True, exist_ok=True)
     spec = {"message": f"{message}\nEvidence: {evidence}", "next": 0}
     (tdir / f"{name}.json").write_text(json.dumps(spec))
-    agent._log_anneal_event(
-        "escalate",
-        {"name": name, "evidence": evidence[:500]},
-        agent_dir=primary,
-    )
+    agent._log_anneal_event("escalate", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
     return f"created {tdir / f'{name}.json'}"
