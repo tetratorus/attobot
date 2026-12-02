@@ -532,8 +532,8 @@ class UnifiedLedgerTests(unittest.TestCase):
         ev = [{"ts": 2.0, "kind": "nudge", "materiality": "loop_break"}]
         res = {sig: sd._settle(law, ledger, "wake:" + sig, ledger["wake:" + sig]["open"], set(), False, True, True, ev, 0, 1)
                for sig in ("tool_loop", "outward_attachment")}
-        self.assertEqual(res["tool_loop"]["v"], 1.0)
-        self.assertEqual(res["outward_attachment"]["v"], 0.0)
+        self.assertEqual(res["tool_loop"]["d"], 1.0)
+        self.assertEqual(res["outward_attachment"]["d"], -1.0)
 
     def test_only_the_act_itself_in_flight_defers_its_settlement(self):
         sd = _load_mod("sd_flight", "opt/subconscious/surprisal_digest.py")
@@ -543,7 +543,7 @@ class UnifiedLedgerTests(unittest.TestCase):
             ledger = {}
             law.choose(ledger, "wake:tool_loop", bounded=False, ctx={"ts": 1.0})
             res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, ev, 0, 1, flying=flying)
-            self.assertEqual(res and res["v"], want, flying)
+            self.assertEqual(res and res["d"], want, flying)
 
     def test_only_a_delivered_stash_directive_is_in_flight(self):
         with tempfile.TemporaryDirectory() as d:
@@ -562,7 +562,7 @@ class UnifiedLedgerTests(unittest.TestCase):
         ev = [{"ts": 2.0, "kind": "escalate", "name": "escalate-x"}]
         res = sd._settle(law, ledger, "wake:outward_reply", ledger["wake:outward_reply"]["open"], set(), False, True, True, ev, 0, 1,
                          verdict="confirmed", flying={"escalate-x"})
-        self.assertEqual(res["v"], 1.0)
+        self.assertEqual(res["d"], 1.0)
 
     def test_an_act_keeps_its_credit_after_its_event_leaves_the_window(self):
         sd = _load_mod("sd_window", "opt/subconscious/surprisal_digest.py")
@@ -571,7 +571,7 @@ class UnifiedLedgerTests(unittest.TestCase):
         ev = [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
         self.assertIsNone(sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, False, ev, 0, 1))
         res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, [], 0, 1)
-        self.assertEqual(res["v"], 1.0)
+        self.assertEqual(res["d"], 1.0)
 
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
@@ -1022,22 +1022,47 @@ class RegimeShiftFalsificationTests(unittest.TestCase):
     def test_wake_rest_is_scored_by_the_primary_not_by_its_own_detector(self):
         sd = _load_mod("sd_regime", "opt/subconscious/surprisal_digest.py")
         law, ledger = sd._load_law(), {}
-        for finished, want in ((True, 1.0), (False, 0.0)):  # fired again on work the primary finished / still stuck mid-turn
+        for finished, want in ((True, 1.0), (False, -1.0)):  # fired again on work the primary finished / still stuck mid-turn
             ledger["wake:tool_loop"] = {"state": "rest", "I": 8.0, "x": 0.0, "open": {"arm": "rest", "ts": 1.0}}
             res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], {"tool_loop"}, False, finished, True, [], 0, 1)
-            self.assertEqual(res["v"], want)
+            self.assertEqual(res["d"], want)
         ev = [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
         ledger["wake:tool_loop"] = {"state": "act", "I": 8.0, "x": 0.0, "open": {"arm": "act", "ts": 1.0, "watcher_turns": 0, "primary_turns": 1, "stuck": True}}
         res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], {"tool_loop"}, False, True, True, ev, 3, 1)
-        self.assertGreater(res["v"], 0.5)  # a broken loop beats a reverse that stays stuck even when the watcher out-spent the primary
+        self.assertAlmostEqual(res["d"], 0.4)  # a broken loop beats a reverse that stays stuck by 1 - c even when the watcher out-spent the primary (c = 0.6)
         self.assertGreater(ledger["wake:tool_loop"]["I"], 8.0)  # banked as a survived challenge
         ledger["wake:memory_near_limit"] = {"state": "rest", "I": 8.0, "x": 0.0, "open": {"arm": "rest", "ts": 1.0}}
         res = sd._settle(law, ledger, "wake:memory_near_limit", ledger["wake:memory_near_limit"]["open"], {"memory_near_limit"}, False, True, True, [], 0, 1)
-        self.assertEqual(res["v"], 0.0)  # a pressure signature is the cost itself: finished replies do not excuse it
+        self.assertEqual(res["d"], -1.0)  # a pressure signature is the cost itself: finished replies do not excuse it
         loop = [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "BASH", "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": "c", "content": "pending"}]
         nudged = loop + [{"role": "user", "content": "[trigger subconscious-loop] [loop_break] stop"}, {"role": "assistant", "content": "Stopping."}] + loop
         self.assertEqual(sd._finished([json.dumps(m) for m in nudged]), (True, True))  # its reply to the nudge finished a turn, though the filter drops it
+
+    def test_a_net_positive_prune_banks_inertia_and_a_wasted_one_heats_toward_rest(self):
+        sd = _load_mod("sd_prune_paired", "opt/subconscious/surprisal_digest.py")
+        law, ev = sd._load_law(), [{"ts": 2.0, "kind": "prune"}]
+
+        def prune(relieved, events=ev, stashed=None):  # the watcher spent 3 turns on 2 primary turns: c = 0.6
+            ledger = {"wake:context_rot": {"state": "act", "I": 8.0, "x": 0.0,
+                                           "open": {"arm": "act", "ts": 1.0, "watcher_turns": 0, "primary_turns": 0, "relieved": relieved}}}
+            res = sd._settle(law, ledger, "wake:context_rot", ledger["wake:context_rot"]["open"], {"context_rot"}, False, True, True, events, 3, 2, stashed=stashed)
+            return res, ledger["wake:context_rot"]
+        res, el = prune(relieved=True)  # the pressure returned only after the relief it bought
+        self.assertAlmostEqual(res["d"], 0.4)  # (1 - 0.6) - 0: it beat a reverse that relieves nothing for free
+        self.assertAlmostEqual(res["v"], 0.7)  # a digest copied before d still reads v = (1 + d)/2
+        self.assertEqual((el["state"], el["x"]), ("act", 0.0))
+        self.assertAlmostEqual(el["I"], 8.0 - math.log2(1 - 0.4 / 2))  # banked as inertia, never heat toward rest
+        half = {"wake:p": {"state": "act", "I": 8.0, "x": 0.0}}
+        law.settle(half, "wake:p", 1 - 0.6, arm="act")  # the same win scored at v = 1 - c is d = 1 - 2c = -0.2
+        self.assertGreater(half["wake:p"]["x"], 0.0)  # it would heat the winner toward rest
+        tie = {"wake:t": {"state": "act", "I": 8.0, "x": 0.0}}
+        law.settle(tie, "wake:t", arm="act", d=0.0)
+        self.assertEqual((tie["wake:t"]["I"], tie["wake:t"]["x"]), (8.0, 0.0))  # a tie carries no evidence
+        for res, el in (prune(relieved=False), prune(True, ev + [{"ts": 3.0, "kind": "blob_lookup", "hash": "h"}], {"h": 2.0})):
+            self.assertEqual(res["d"], -1.0)  # the pressure persisted through it, or its stash was looked up again
+            self.assertEqual((el["state"], el["I"]), ("act", 8.0))
+            self.assertAlmostEqual(el["x"], math.log2(1.5))  # a wasted prune heats toward rest
 
     def test_escalate_held_while_ignored_and_reopened_when_the_owner_returns(self):
         t = OneElementEngineTests("test_every_adaptive_part_is_an_element_in_one_ledger")

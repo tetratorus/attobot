@@ -53,7 +53,7 @@ def run(args):
         if op := (ledger.get(key) or {}).get("open"):
             verdict = law.owner_verdict(rows[int(op.get("lines", 0)):])
             if op["arm"] == "act" or verdict == "corrected":
-                law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
+                law.settle(ledger, key, d=1.0 if verdict == "confirmed" else -1.0)
             else:
                 ledger[key].pop("open")  # nobody was asked to answer a held alert: only a correction is evidence
         arm = law.choose(ledger, key, ctx={"ts": time.time(), "lines": len(rows)}, censored=True)

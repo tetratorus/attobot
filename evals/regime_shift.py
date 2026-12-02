@@ -85,10 +85,10 @@ def _frozen(law, pinned):
     f = types.ModuleType("frozen_law")
     f.__dict__.update(law.__dict__)
 
-    def settle(ledger, key, v, *a, **k):
+    def settle(ledger, key, *a, **k):
         el = ledger.get(key) or {}
         keep = {k2: el[k2] for k2 in ("state", "I", "x") if k2 in el}
-        res = law.settle(ledger, key, v, *a, **k)
+        res = law.settle(ledger, key, *a, **k)
         el.update(keep)
         return res
 
