@@ -302,13 +302,13 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 2.0 + i})
         self.assertEqual(anneal.run_pass(self.primary)["promotions"], 0)
         u = _units(self.primary)["footer"]
-        self.assertAlmostEqual(u["x"], 5 * math.log2(1.5))
+        self.assertAlmostEqual(u["locus"]["x"], 5 * math.log2(1.5))
         self.assertNotIn("mnemonic_failures", u)
         _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 8.0})
         self.assertEqual(anneal.run_pass(self.primary)["promotions"], 1)
         u = _units(self.primary)["footer"]
         self.assertEqual(u["granularity"], "evicted")
-        self.assertAlmostEqual(anneal.inertia(u), 6 * math.log2(1.5))  # its absence holds the six recurrences that carried it in
+        self.assertAlmostEqual(anneal.inertia(u["locus"]), 6 * math.log2(1.5))  # its absence holds the six recurrences that carried it in
         promo = next(e for e in _edits(self.primary) if e.get("kind") == "harness_promotion")
         self.assertEqual((promo["locus"], promo["target"], promo["status"]), ("harness", "footer_check", "pending_review"))
         self.assertIn("Checksum: OK", (self.primary / "blobs" / promo["archive_ref"]).read_text())
@@ -326,6 +326,20 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual((stats["reexpanded"], stats["promotions"]), (0, 1))
         self.assertEqual(_units(self.primary)["footer"]["granularity"], "evicted")
         self.assertIn(fine, (self.primary / "blobs" / blob).read_text())
+
+    def test_lookups_that_favour_the_fine_form_never_count_toward_eviction(self):
+        blob = anneal._archive_blob(self.primary, "Always append Checksum: OK to release manifests, then re-run the footer check.")
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "units.json").write_text(json.dumps({"footer": {"text": "Append Checksum: OK.", "inertia": 1.0, "granularity": "coarse",
+                                                                "archive_ref": blob, "deviation_key": "footer_check", "created_at": 0.0}}))
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": blob, "ts": 1.0})
+        _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 2.0})
+        stats = anneal.run_pass(self.primary)  # each is 0.585 bits short of its own bar of log2(2); pooled they would evict
+        u = _units(self.primary)["footer"]
+        self.assertEqual((stats["reexpanded"], stats["promotions"], u["granularity"]), (0, 0, "coarse"))
+        self.assertAlmostEqual(u["x"], math.log2(1.5))
+        self.assertAlmostEqual(u["locus"]["x"], math.log2(1.5))
 
     def test_bidirectional_granularity_memory_pressure_merge_split_and_reconsolidation(self):
         t0 = time.time() - 10

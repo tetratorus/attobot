@@ -419,10 +419,11 @@ def _handle_deviation(agent_dir, L, ev, stats, emitted):
     for u in _live(L):
         if (u.get("deviation_key") != dev_key and u.get("id") != dev_key) or ts <= float(u.get("created_at", 0.0)):
             continue
-        if not _lost(L, u):
+        loc = element(u, "locus", I=inertia(u))  # the rule against its absence, apart from its granularity's heat
+        if settle(u, "locus", 0.0, arm="act", bits=REGIME_BITS["D"])["turn"] != "switch":
             continue
         blob = _evict_unit(agent_dir, u, now=ts)
-        rat = f"Mnemonic failure: '{u['id']}' rendered while '{dev_key}' recurred until its absence won ({inertia(u):.1f} bits)."
+        rat = f"Mnemonic failure: '{u['id']}' rendered while '{dev_key}' recurred until its absence won ({inertia(loc):.1f} bits)."
         element(L, f"edit:promote-{int(ts)}-{u['id']}", I=0.0, state="rest", bounded=False, id=f"promote-{int(ts)}-{u['id']}", ts=ts,
                 kind="harness_promotion", locus="harness", op="harness_patch", target=dev_key, source_unit_id=u["id"], archive_ref=blob,
                 regime="D", status="pending_review", rationale=rat)
