@@ -512,6 +512,22 @@ time.sleep(60)
             else:
                 self.assertIn("tool_loop", res)
 
+    def test_surprisal_digest_recurring_memory_alert_backs_off(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_mem")
+        primary = self.root / "agent_mem"
+        primary.mkdir()
+        state = self.root / "sub_mem/.surprisal_state.json"
+        (primary / "MEMORY.md").write_text("m" * 9000)
+
+        # First scan wakes on memory_near_limit
+        self.assertIn("memory_near_limit", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0))
+        # Scans during the no-op grace period must not re-wake or reset last_wake_ts
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+        # Once grace period passes with no action, noop_wakes increments and cooldown suppresses further wakes
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1180.0), "")
+        self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

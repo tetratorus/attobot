@@ -330,6 +330,7 @@ def compute_digest(
     last_wake_ts = float(state.get("last_wake_ts", 0.0))
     last_eval_wake_ts = float(state.get("last_eval_wake_ts", 0.0))
     noop_wakes = int(state.get("noop_wakes", 0))
+    pending_wake = False
     if last_wake_ts > 0:
         acted = any(
             e.get("kind") in ("nudge", "prune", "escalate", "proposal") and float(e.get("ts") or 0) >= last_wake_ts
@@ -339,10 +340,13 @@ def compute_digest(
             noop_wakes = 0
             state["noop_wakes"] = 0
             state["last_eval_wake_ts"] = last_wake_ts
-        elif last_wake_ts != last_eval_wake_ts and (now - last_wake_ts) >= noop_grace_s:
-            noop_wakes += 1
-            state["noop_wakes"] = noop_wakes
-            state["last_eval_wake_ts"] = last_wake_ts
+        elif last_wake_ts != last_eval_wake_ts:
+            if (now - last_wake_ts) >= noop_grace_s:
+                noop_wakes += 1
+                state["noop_wakes"] = noop_wakes
+                state["last_eval_wake_ts"] = last_wake_ts
+            else:
+                pending_wake = True
 
     kept_msgs = _filter_messages(raw_msg_lines, start_line)
     current_msg_lines = start_line + len(raw_msg_lines) - 1
@@ -382,7 +386,8 @@ def compute_digest(
         return ""
 
     cooldown = min(base_cooldown_s * (2 ** noop_wakes), max_cooldown_s) if noop_wakes > 0 else 0
-    if cooldown > 0 and (now - last_wake_ts) < cooldown and not (high_priority or score >= 2.0 * threshold):
+    in_cooldown = pending_wake or (cooldown > 0 and (now - last_wake_ts) < cooldown)
+    if in_cooldown and not (high_priority or score >= 2.0 * threshold):
         save_state(state)
         return ""
 
