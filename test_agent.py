@@ -503,13 +503,16 @@ time.sleep(60)
         out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0, rng=MEAN_DRAW)
         self.assertIn("high_stakes_action", out)
 
-        # 2. Late action arriving after a scan clears noop_wakes instead of staying stuck
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0, rng=MEAN_DRAW), "")
-        self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)  # within grace period
+        # 2. An action stays unscored until the primary has had a chance to act on it, then earns credit
         (primary / "anneal").mkdir(exist_ok=True)
-        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1110.0, "kind": "nudge", "primary_lines": 3}) + "\n")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0, rng=MEAN_DRAW), "")
-        self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1070.0, "kind": "nudge", "primary_lines": 3}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0, rng=MEAN_DRAW), "")
+        self.assertIn("open", json.loads((primary / "anneal/ledger.json").read_text())["wake:high_stakes_action"])
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "Reverted the sudo change."}) + "\n")
+        sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0, rng=MEAN_DRAW)
+        act = json.loads((primary / "anneal/ledger.json").read_text())["wake:high_stakes_action"]["act"]
+        self.assertGreater(act["w"], 8.0)
 
         # 3. Slow tool loop spanning 3 separate scans is detected via persisted last_tool_sig/run
         poll = {"role": "assistant", "content": "", "tool_calls": [{"id": "p", "function": {"name": "BASH", "arguments": "{\"cmd\":\"git status\"}"}}]}

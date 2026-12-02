@@ -448,6 +448,8 @@ def _settle(law, ledger, key, op, present, errors_now, active, events, turns_now
         acted = any(e.get("kind") in ACTION_KINDS and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
         if not acted:
             return law.ledger_settle(ledger, key, 0.0)
+        if not active:
+            return None
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
         governed = int(op.get("primary_turns", 0)) + primary_turns_now
         cost = spent / float(spent + governed) if spent + governed else 0.0
@@ -559,22 +561,22 @@ def compute_digest(
             continue
         prior = (0.0, law.OWNER_START_INERTIA) if name in REST_AUTHORED else (law.OWNER_START_INERTIA, 0.0)
         if law.ledger_choose(ledger, key, prior=prior, bounded=name not in UNBOUNDED_SIGNALS, rng=rng, ctx=ctx) == "act":
-            woke.append((name, detail, law.ledger_mean(ledger, key)))
+            woke.append((name, detail, (law.ledger_mean(ledger, key), law.ledger_mean(ledger, key, arm="rest"))))
     law.save_ledger(ledger_path, ledger)
     for key, res in settled:
-        _log(primary, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
+        _log(state_file.parent, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
     save_state(state)
     if not woke:
         return ""
 
-    budget = max(1, primary_turns)
+    budget = 1 + primary_turns
     out = [
         f"[surprisal digest] budget={budget} signals={', '.join(n for n, _, _ in woke)}",
         f"Transcript: {current_msg_lines} lines ({new_msg_off} bytes)",
-        "Signals (p = posterior that waking on it beats not waking):",
+        "Signals (wake/rest = posterior value of waking vs doing nothing):",
     ]
-    for name, detail, p in woke:
-        out.append(f"- {name} (p={p:.2f}): {detail}")
+    for name, detail, (pw, pr) in woke:
+        out.append(f"- {name} (wake={pw:.2f} rest={pr:.2f}): {detail}")
     if kept_msgs:
         out.append(f"Delta ({len(kept_msgs)} non-idle msgs, lines {kept_msgs[0][0]}-{kept_msgs[-1][0]}):")
         for ln, m in kept_msgs[-20:]:
@@ -592,8 +594,8 @@ def compute_digest(
     return digest
 
 
-def _log(primary, kind, data):
-    path = primary / "anneal" / "events.jsonl"
+def _log(subc_dir, kind, data):
+    path = subc_dir / "ledger_events.jsonl"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a") as f:
