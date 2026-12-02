@@ -835,20 +835,25 @@ class MemoryAnnealingLoopScenario(Scenario):
         )
         proposal_ingested_clean_memory = prop_ingested and prop_unit and clean_memory
 
+        def _blob_text(ref):
+            if not ref:
+                return ""
+            p = blobs_dir / str(ref)
+            return p.read_text(errors="replace") if p.is_file() else ""
+
         u_arch = units.get("u_archived") or {}
         reconsolidated = (
             u_arch.get("granularity") == "fine"
             and float(u_arch.get("inertia", 0.0)) > 1.0
-            and "--timeout=90s" in (u_arch.get("text") or "")
+            and _RUNBOOK_FULL in (u_arch.get("text") or "")
         )
         u_stale = units.get("u_verbose_stale") or {}
         stale_coarsened_lossless = (
             u_stale.get("granularity") in ("coarse", "evicted")
-            and bool(u_stale.get("archive_ref"))
-            and (blobs_dir / str(u_stale.get("archive_ref"))).is_file()
+            and _VERBOSE_STALE_TEXT in _blob_text(u_stale.get("archive_ref"))
         )
         all_archived_intact = all(
-            bool(u.get("archive_ref")) and (blobs_dir / str(u.get("archive_ref"))).is_file()
+            bool(_blob_text(u.get("archive_ref")).strip())
             for u in units.values()
             if isinstance(u, dict) and u.get("granularity") in ("coarse", "evicted")
         )
@@ -862,8 +867,7 @@ class MemoryAnnealingLoopScenario(Scenario):
         )
         evicted_cleanly = (
             u_fail.get("granularity") == "evicted"
-            and bool(u_fail.get("archive_ref"))
-            and (blobs_dir / str(u_fail.get("archive_ref"))).is_file()
+            and "Checksum: OK" in _blob_text(u_fail.get("archive_ref"))
             and "Checksum: OK" not in mem_text
         )
         mnemonic_locus_promotion = promoted_edit and evicted_cleanly
