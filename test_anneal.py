@@ -466,6 +466,15 @@ class UnifiedLedgerTests(unittest.TestCase):
                          verdict="confirmed", flying={"escalate-x"})
         self.assertEqual(res["v"], 1.0)
 
+    def test_an_act_keeps_its_credit_after_its_event_leaves_the_window(self):
+        sd = _load_mod("sd_window", "opt/subconscious/surprisal_digest.py")
+        law, ledger = sd._load_law(), {}
+        law.choose(ledger, "wake:tool_loop", bounded=False, ctx={"ts": 1.0})
+        ev = [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
+        self.assertIsNone(sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, False, ev, 0, 1))
+        res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, [], 0, 1)
+        self.assertEqual(res["v"], 1.0)
+
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
 
