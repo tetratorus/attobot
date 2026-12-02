@@ -161,16 +161,16 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         anneal.run_pass(self.primary)
         u1 = _units(self.primary)["u1"]
         self.assertGreaterEqual(anneal.inertia(u1), 25.0)
-        self.assertAlmostEqual(anneal.pace_layer(u1), 4.74, places=2)
+        self.assertAlmostEqual(anneal.bar(u1, 3) - 3, 4.74, places=2)  # the pace layer is the bar's log2(1 + I), nothing else
+        self.assertNotIn("surprisal", u1)
 
-        # Surprise raises attention regardless of high inertia (decoupled attention vs inertia)
-        _append_event(self.primary, {"kind": "surprisal", "unit_id": "u1", "weight": 5.0, "ts": t0 + 20})
+        # Surprise heats a hardened unit at full speed from its first loss (attention decoupled from inertia)
+        _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": -0.95, "regime": "P", "ts": t0 + 29})
         anneal.run_pass(self.primary)
-        u1 = _units(self.primary)["u1"]
-        self.assertEqual(anneal.attention_weight(u1), 6.0)
+        self.assertGreater(_units(self.primary)["u1"]["x"], 0.5)
 
         # Sustained losses cause standing challenger to win and coarsen -> then evict to 0 tokens
-        for i in range(15):
+        for i in range(14):
             _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": -0.95, "regime": "P", "ts": t0 + 30 + i})
         stats = anneal.run_pass(self.primary)
         u1 = _units(self.primary)["u1"]
@@ -189,7 +189,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         anneal.run_pass(self.primary)
         u = _units(self.primary)["style"]
         self.assertEqual(anneal.inertia(u), anneal.OWNER_START_INERTIA)
-        self.assertEqual(u["surprisal"], 0.0)
+        self.assertEqual(u["x"], 0.0)
 
         # Confirming order: zero surprisal, raises inertia
         _append_event(self.primary, {
@@ -199,7 +199,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         anneal.run_pass(self.primary)
         u = _units(self.primary)["style"]
         self.assertEqual(anneal.inertia(u), anneal.OWNER_START_INERTIA * 2)
-        self.assertEqual(u["surprisal"], 0.0)
+        self.assertEqual(u["x"], 0.0)
 
         # Clashing order against high-inertia memory -> pushback, no silent overwrite
         _append_event(self.primary, {
@@ -210,7 +210,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual(stats["pushbacks"], 1)
         u = _units(self.primary)["style"]
         self.assertIn("under three sentences", u["text"])
-        self.assertGreater(u["surprisal"], 0.0)
+        self.assertEqual(u["x"], anneal.OWNER_START_INERTIA)  # the clash is heat, kept until the owner answers
         edits = _edits(self.primary)
         self.assertTrue(any(e.get("kind") == "owner_pushback" and e.get("status") == "pending_pushback" for e in edits))
 
@@ -223,6 +223,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         units = _units(self.primary)
         self.assertIn("style__investors", units)
         self.assertIn("under three sentences", units["style"]["text"])
+        self.assertEqual(units["style"]["x"], 0.0)  # the order belonged to another scope: its heat leaves the old rule
 
         # Back-off resolution boosts inertia
         old_i = anneal.inertia(units["style"])
@@ -239,6 +240,130 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         u = _units(self.primary)["style"]
         self.assertEqual(u["text"], "Use structured five-bullet briefs for external emails.")
         self.assertTrue((self.primary / "blobs" / u["archive_ref"]).is_file())
+
+    def test_owner_order_clash_enters_below_the_bar_pushes_back_above_it_and_insistence_overrides(self):
+        self.assertFalse(hasattr(anneal, "HIGH_INERTIA_BAR"))
+        (self.primary / "MEMORY.md").write_text("- Always reply in English.\n")
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Always sign off with a short name.", "ts": 1.0})
+        anneal.run_pass(self.primary)
+        legacy = next(u for u in _units(self.primary).values() if u["id"].startswith("legacy-"))
+        self.assertEqual(anneal.inertia(legacy), 0.0)
+        # Low inertia: 8 bits of order clear the legacy line's 1 + log2(1) bar, so the order enters at once
+        _append_event(self.primary, {"kind": "owner_order", "target": legacy["id"], "text": "Never reply in English; reply in Bahasa.", "ts": 2.0})
+        stats = anneal.run_pass(self.primary)
+        u = _units(self.primary)[legacy["id"]]
+        self.assertEqual((stats["pushbacks"], u["text"], u["owner_order"]), (0, "Never reply in English; reply in Bahasa.", True))
+        self.assertEqual(anneal.inertia(u), anneal.OWNER_START_INERTIA)  # it holds the bits that carried it in
+        self.assertIn("Always reply in English.", (self.primary / "blobs" / u["archive_ref"]).read_text())
+        # High inertia: an owner's own rule prices its flip as scored text, 8 + log2(9) bits > 8, so a clash pushes back
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Never sign off with a name.", "ts": 3.0})
+        stats = anneal.run_pass(self.primary)
+        u = _units(self.primary)["tone"]
+        self.assertEqual((stats["pushbacks"], u["text"]), (1, "Always sign off with a short name."))
+        pb = next(e for e in _edits(self.primary) if e.get("kind") == "owner_pushback")
+        self.assertEqual(pb["message"].count("\n"), 0)
+        self.assertIn("override, split scope, or keep?", pb["message"])
+        # Insistence is evidence: a second clashing order brings 16 bits > 11.2 and takes over, closing the pushback
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Never sign off with a name.", "ts": 4.0})
+        stats = anneal.run_pass(self.primary)
+        u = _units(self.primary)["tone"]
+        self.assertEqual((stats["pushbacks"], u["text"], anneal.inertia(u)), (0, "Never sign off with a name.", 2 * anneal.OWNER_START_INERTIA))
+        self.assertEqual(next(e for e in _edits(self.primary) if e.get("kind") == "owner_pushback")["status"], "resolved_override")
+
+    def test_an_owner_rule_from_an_older_ledger_still_pushes_back(self):
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "ledger.json").write_text(json.dumps({"unit:tone": {"state": "act", "I": 8.0, "x": 0.0, "id": "tone", "text": "Always sign off with a short name.",
+                                                                    "scope": "global", "granularity": "fine", "owner_order": True, "created_at": 0.0}}))
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Never sign off with a name.", "ts": 1.0})
+        self.assertEqual(anneal.run_pass(self.primary)["pushbacks"], 1)
+        self.assertEqual(_units(self.primary)["tone"]["text"], "Always sign off with a short name.")
+
+    def test_owner_keep_withdraws_the_clash_and_a_confirm_event_banks_through_the_law(self):
+        _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "text": "Always attach a PDF.", "ts": 1.0})
+        _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "text": "Never attach a PDF.", "ts": 2.0})
+        anneal.run_pass(self.primary)
+        self.assertEqual(_units(self.primary)["fmt"]["x"], anneal.OWNER_START_INERTIA)
+        _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "resolution": "keep", "ts": 3.0})
+        anneal.run_pass(self.primary)
+        u = _units(self.primary)["fmt"]
+        self.assertEqual((u["text"], u["x"], anneal.inertia(u)), ("Always attach a PDF.", 0.0, anneal.OWNER_START_INERTIA))  # withdrawn, no bonus
+        self.assertEqual(next(e for e in _edits(self.primary) if e.get("kind") == "owner_pushback")["status"], "resolved_keep")
+        _append_event(self.primary, {"kind": "confirm", "unit_id": "fmt", "weight": 2.0, "ts": 4.0})
+        anneal.run_pass(self.primary)
+        self.assertEqual(anneal.inertia(_units(self.primary)["fmt"]), anneal.OWNER_START_INERTIA + 2.0)
+
+    def test_locus_competition_runs_on_heat_not_a_failure_count(self):
+        _append_event(self.primary, {"kind": "owner_order", "target": "footer", "text": "Always append Checksum: OK to manifests.",
+                                     "deviation_key": "footer_check", "ts": 1.0})
+        anneal.run_pass(self.primary)
+        # An owner's rule holds 8 bits: each recurrence while it renders is a certain loss, log2(1.5) bits against log2(9)
+        for i in range(5):
+            _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 2.0 + i})
+        self.assertEqual(anneal.run_pass(self.primary)["promotions"], 0)
+        u = _units(self.primary)["footer"]
+        self.assertAlmostEqual(u["locus"]["x"], 5 * math.log2(1.5))
+        self.assertNotIn("mnemonic_failures", u)
+        _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 8.0})
+        self.assertEqual(anneal.run_pass(self.primary)["promotions"], 1)
+        u = _units(self.primary)["footer"]
+        self.assertEqual(u["granularity"], "evicted")
+        self.assertAlmostEqual(anneal.inertia(u["locus"]), 6 * math.log2(1.5))  # its absence holds the six recurrences that carried it in
+        promo = next(e for e in _edits(self.primary) if e.get("kind") == "harness_promotion")
+        self.assertEqual((promo["locus"], promo["target"], promo["status"]), ("harness", "footer_check", "pending_review"))
+        self.assertIn("Checksum: OK", (self.primary / "blobs" / promo["archive_ref"]).read_text())
+
+    def test_a_condensed_rule_whose_deviation_recurs_loses_its_locus_in_any_form(self):
+        fine = "Always append Checksum: OK to release manifests, then re-run the footer check before tagging."
+        blob = anneal._archive_blob(self.primary, fine)
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "units.json").write_text(json.dumps({"footer": {"text": "Append Checksum: OK.", "inertia": 0.0, "granularity": "coarse",
+                                                                "archive_ref": blob, "deviation_key": "footer_check", "created_at": 0.0}}))
+        for i in range(3):  # one batch: a re-expansion would be scored on deviations its fine form never rendered for
+            _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 1.0 + i})
+        stats = anneal.run_pass(self.primary, memory_limit=40)  # pressure would re-condense a re-expanded rule at once
+        self.assertEqual((stats["reexpanded"], stats["promotions"]), (0, 1))
+        self.assertEqual(_units(self.primary)["footer"]["granularity"], "evicted")
+        promo = next(e for e in _edits(self.primary) if e.get("kind") == "harness_promotion")
+        self.assertEqual(promo["archive_ref"], blob)  # the guard proposal points at the fine rule it replaces
+        self.assertIn(fine, (self.primary / "blobs" / promo["archive_ref"]).read_text())
+
+    def test_lookups_that_favour_the_fine_form_never_count_toward_eviction(self):
+        blob = anneal._archive_blob(self.primary, "Always append Checksum: OK to release manifests, then re-run the footer check.")
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "units.json").write_text(json.dumps({"footer": {"text": "Append Checksum: OK.", "inertia": 1.0, "granularity": "coarse",
+                                                                "archive_ref": blob, "deviation_key": "footer_check", "created_at": 0.0}}))
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": blob, "ts": 1.0})
+        _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 2.0})
+        stats = anneal.run_pass(self.primary)  # each is 0.585 bits short of its own bar of log2(2); pooled they would evict
+        u = _units(self.primary)["footer"]
+        self.assertEqual((stats["reexpanded"], stats["promotions"], u["granularity"]), (0, 0, "coarse"))
+        self.assertAlmostEqual(u["x"], math.log2(1.5))
+        self.assertAlmostEqual(u["locus"]["x"], math.log2(1.5))
+
+    def test_a_rule_lookups_bring_back_competes_for_its_locus_anew_whatever_the_order(self):
+        blob = anneal._archive_blob(self.primary, "Always append Checksum: OK to release manifests, then re-run the footer check.")
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "units.json").write_text(json.dumps({u: {"text": "Append Checksum: OK.", "inertia": 0.0, "granularity": "coarse", "archive_ref": blob,
+                                                         "deviation_key": f"check_{u}", "created_at": 0.0} for u in ("a", "b")}))
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": blob, "ts": 1.0})  # re-expands both, banking 0.585 bits each
+        _append_event(self.primary, {"kind": "deviation", "deviation_key": "check_a", "ts": 2.0})
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual((stats["reexpanded"], stats["promotions"]), (2, 1))  # the lookup never raised a's locus bar above log2(1)
+        self.assertEqual(_units(self.primary)["a"]["granularity"], "evicted")
+        for i in range(2):  # two lookups clear log2(1 + 0.585): a comes back and its locus restarts at act
+            _append_event(self.primary, {"kind": "blob_lookup", "hash": blob, "ts": 3.0 + i / 2})
+        stats = anneal.run_pass(self.primary)
+        a = _units(self.primary)["a"]
+        self.assertEqual((stats["reexpanded"], a["granularity"], a["locus"]["state"]), (1, "fine", "act"))
+        self.assertAlmostEqual(anneal.inertia(a["locus"]), anneal.inertia(a))
+        for i in range(2):
+            _append_event(self.primary, {"kind": "deviation", "deviation_key": "check_a", "ts": 4.0 + i})
+        self.assertEqual(anneal.run_pass(self.primary)["promotions"], 1)  # the restored rule loses its locus again
+        self.assertEqual(_units(self.primary)["a"]["granularity"], "evicted")
 
     def test_bidirectional_granularity_memory_pressure_merge_split_and_reconsolidation(self):
         t0 = time.time() - 10
