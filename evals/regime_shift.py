@@ -69,8 +69,12 @@ def deepseek(model="deepseek-chat"):
     return watch
 
 
-def _frozen(law, state):
-    """The same law with every flip frozen: occasions open and settle, state, inertia and heat never move."""
+KEY = "wake:tool_loop"
+
+
+def _frozen(law, pinned):
+    """The same law with every flip frozen: occasions open and settle, state, inertia and heat never move.
+    The benchmark's element is pinned to `pinned`; every other element keeps its authored prior."""
     f = types.ModuleType("frozen_law")
     f.__dict__.update(law.__dict__)
 
@@ -81,9 +85,8 @@ def _frozen(law, state):
         el.update(keep)
         return res
 
-    def choose(ledger, key, I=law.OWNER_START_INERTIA, state_=None, *a, **k):
-        k.pop("state", None)
-        return law.choose(ledger, key, I, state or "act", *a, **k)
+    def choose(ledger, key, I=law.OWNER_START_INERTIA, state="act", *a, **k):
+        return law.choose(ledger, key, I, pinned if key == KEY else state, *a, **k)
     f.settle, f.choose = settle, choose
     return f
 
@@ -114,10 +117,10 @@ def run(arm, watcher=oracle, repo=ROOT, steps=(40, 40), t0=1000.0):
         append(P / "messages.jsonl", rows)
         tail = (tail + rows)[-12:]
         digest = sd.compute_digest(str(P), str(S / ".surprisal_state.json"), now=t)
-        el = json.loads((P / "anneal" / "ledger.json").read_text()).get("wake:tool_loop", {})
+        el = json.loads((P / "anneal" / "ledger.json").read_text()).get(KEY, {})
         if el and (not out["flips"] or out["flips"][-1][1] != el["state"]):
             out["flips"].append((step, el["state"]))
-        if digest:
+        if digest and el.get("open", {}).get("ts") == t and el["open"].get("arm") == "act":  # this detector woke; others are not the experiment
             acted, turns, tokens = watcher(digest, tail, looping and ph == "B")
             out[ph + "_wakes"] += 1
             out[ph + "_turns"] += turns
