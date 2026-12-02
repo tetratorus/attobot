@@ -568,6 +568,15 @@ time.sleep(60)
             f.write(json.dumps({"ts": 2000.0, "kind": "escalate", "name": "runway2"}) + "\n")
         self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2700.0))
 
+        # A Telegram message preceding an escalation in the same scan must NOT acknowledge the later escalation
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "<system-message>[telegram 2] earlier chat</system-message>"}) + "\n")
+            f.write(json.dumps({"role": "user", "content": "<system-message>[trigger escalate-runway3] alert</system-message>"}) + "\n")
+        with (primary / "anneal/events.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": 3020.0, "kind": "escalate", "name": "runway3"}) + "\n")
+        sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3060.0)
+        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3700.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -275,13 +275,19 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
     if len(kept_msgs) >= 15:
         add("velocity_spike", 1.0, f"{len(kept_msgs)} non-idle messages in slice")
 
-    has_tg_reply = any(
-        m.get("role") == "user" and _unwrap(m.get("content") or "").startswith("[telegram ")
-        for _, m in kept_msgs
-    )
-    new_tg_reply_ts = max(float(last_tg_reply_ts or 0.0), now) if has_tg_reply else float(last_tg_reply_ts or 0.0)
+    saw_tg_after_esc = False
+    for _, m in kept_msgs:
+        if m.get("role") == "user":
+            u = _unwrap(m.get("content") or "")
+            if u.startswith("[trigger escalate-"):
+                saw_tg_after_esc = False
+            elif u.startswith("[telegram "):
+                saw_tg_after_esc = True
 
     pending_escalations = list((primary / "triggers").glob("escalate-*.json")) if (primary / "triggers").is_dir() else []
+    new_tg_reply_ts = float(last_tg_reply_ts or 0.0)
+    if saw_tg_after_esc and not pending_escalations:
+        new_tg_reply_ts = max(new_tg_reply_ts, now)
     if pending_escalations:
         add("stale_escalation", 1.5, f"{len(pending_escalations)} pending escalate trigger(s)", urgent=True)
     else:
