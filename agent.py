@@ -324,9 +324,9 @@ def web_fetch(args):
     except Exception as e:
         return f"fetch error: {e}"
 
-def stash_messages(args, drop=None):
+def stash_messages(args, skip=None):  # skip: the row of the directive being run, which leaves in this rewrite unarchived
     path = args.get("path") or f"{AGENT_DIR}/messages.jsonl"
-    keep = lambda rows: [r for r in rows if not (drop and drop(_msg(r)))]
+    keep = lambda rows, at: [r for i, r in enumerate(rows, at) if i != skip]
 
     with _message_file(path) as f:
         lines = f.read().splitlines()
@@ -346,7 +346,8 @@ def stash_messages(args, drop=None):
     if s >= e:
         return "nothing safe to stash"
 
-    target = "\n".join(keep(lines[s:e]))
+    rows = keep(lines[s:e], s)
+    target = "\n".join(rows)
     try:
         response = llm(
             [{"role": "user", "content": "Summarize this conversation segment in 1 paragraph. Be terse, factual. Plain text only; do not emit tool calls or XML/JSON markup.\n\n" + target}],
@@ -359,7 +360,7 @@ def stash_messages(args, drop=None):
         life(f"[stash summary failed] {exc}")
         summary = "(summary unavailable)"
     marker = stash(target)
-    count = e - s
+    count = len(rows)
     placeholder = json.dumps({"role": "user", "content": f"<system-message>\n{count} lines stashed to {marker}. \nsummary: {summary}</system-message>"})
     if len(placeholder) >= len(target):
         placeholder = json.dumps({"role": "user", "content": f"<system-message>{count} lines stashed to {marker}</system-message>"})
@@ -370,7 +371,7 @@ def stash_messages(args, drop=None):
         current = f.read().splitlines()
         if current[:n] != lines:
             return "stash failed because target range no longer in file (file was modified)"
-        _rewrite_messages(f, "\n".join(keep(current[:s]) + [placeholder] + keep(current[e:])) + "\n")
+        _rewrite_messages(f, "\n".join(keep(current[:s], 0) + [placeholder] + keep(current[e:], e)) + "\n")
     return f"{count} lines stashed to {marker}"
 
 TOOLS = [

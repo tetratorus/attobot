@@ -342,19 +342,21 @@ def trigger_cmd(name, cmd):  # computed condition: stdout fires the trigger; a f
 
 def exec_stash_directive(arg):
     path = f"{a.AGENT_DIR}/messages.jsonl"
-    directive = lambda m: m.get("role") == "user" and a._stash_directive_arg(m.get("content") or "") is not None
     with a._message_file(path) as f:
-        n = len(f.read().splitlines())
+        lines = f.read().splitlines()
+    n = len(lines)
+    at = next((i for i, ln in enumerate(lines) if a._msg(ln).get("role") == "user" and a._stash_directive_arg(a._msg(ln).get("content") or "") is not None), None)
     p = arg.split() if arg else []
     try:  # the directive leaves in its stash's own rewrite: in flight until then, never replayed after
         if arg == "all" and n > 1:
-            a.stash_messages({"start": 1, "end": n}, drop=directive)
+            a.stash_messages({"start": 1, "end": n}, skip=at)
         elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-            a.stash_messages({"start": int(p[0]), "end": int(p[1])}, drop=directive)
+            a.stash_messages({"start": int(p[0]), "end": int(p[1])}, skip=at)
         else:
-            a.stash_messages({}, drop=directive)
-    finally:  # a stash that did not land leaves nothing to replay either
+            a.stash_messages({}, skip=at)
+    finally:  # a stash that did not land drops its own directive, and only it
         with a._message_file(path) as f:
-            msgs = [json.loads(ln) for ln in f.read().splitlines()]
-            a._rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in msgs if not directive(m)))
+            current = f.read().splitlines()
+            if at is not None and current[:n] == lines:
+                a._rewrite_messages(f, "".join(ln + "\n" for ln in current[:at] + current[at + 1:]))
     a.life(f"[stash directive] {arg or 'default'}")

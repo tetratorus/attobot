@@ -696,7 +696,8 @@ class OneElementEngineTests(unittest.TestCase):
         for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?",
                      "That's right", "that\u2019s correct", "It's true", "this is accurate", "Exactly right", "Correct!",
                      "you got it", "You made my day", "should be fine", "don't stop", "nothing wrong with it",
-                     "No doubt, ship it", "no mistakes, thanks", "Thanks for fixing those mistakes", "you fixed the typo, great"):
+                     "No doubt, ship it", "no mistakes, thanks", "Thanks for fixing those mistakes", "you fixed the typo, great",
+                     "Thanks for fixing both mistakes", "you fixed all 3 typos", "thanks for fixing your two errors"):
             self.assertEqual(self.law.owner_verdict([{"role": "assistant", "content": text}, {"role": "user", "content": f"<system-message>[telegram 2] {text}</system-message>"}]), "confirmed", text)
         self.assertIsNone(self.law.owner_verdict([{"role": "assistant", "content": "It is $99."}, {"role": "user", "content": "[trigger heartbeat] ping"}]))
 
