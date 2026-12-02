@@ -679,7 +679,8 @@ class OneElementEngineTests(unittest.TestCase):
     def test_owner_verdict_detects_corrections_and_moves_on(self):
         for text in ("That's wrong", "no, it's $149", "it's $149, not $99", "You said Tuesday", "stop pinging me", "Incorrect total",
                      "That isn't right", "that\u2019s not correct", "Not quite right", "I meant Friday", "It should say $149",
-                     "please revert that", "not exactly what I asked for", "there's a typo in the total", "please fix the typo"):
+                     "please revert that", "not exactly what I asked for", "there's a typo in the total", "please fix the typo",
+                     "You haven't fixed the typo", "You fixed the wrong typo"):
             self.assertEqual(self.law.owner_verdict([{"role": "user", "content": f"[telegram 1] {text}"}]), "corrected", text)
         for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?",
                      "That's right", "that\u2019s correct", "It's true", "this is accurate", "Exactly right", "Correct!",
