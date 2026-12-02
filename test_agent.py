@@ -903,6 +903,28 @@ class SingleWriterFenceTests(unittest.TestCase):
             self._run(f"echo '- c' >> {mem}")
         self.assertEqual(mem.read_text(), "- b\n- c\n")
 
+    def test_bash_guard_follows_copies_subshells_and_heredocs(self):
+        ledger = self.primary / "anneal" / "ledger.json"
+        ledger.write_text('{"live": 1}')
+        bak = self.root / "bak" / "anneal"
+        bak.mkdir(parents=True)
+        (bak / "ledger.json").write_text('{"stale": 1}')
+        (self.root / "x.txt").write_text("x")
+        with self._as(self.primary):
+            for cmd in (
+                f"cp -r {bak} {self.primary}/",
+                f"mv {bak} {self.primary}",
+                f"cp -t {self.primary}/anneal {self.root}/x.txt",
+                f"sed --in-place=.bak s/live/x/ {ledger}",
+                f"cd {self.primary} && (cd /tmp) && rm anneal/ledger.json",
+            ):
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(self._run(cmd).startswith("error:"))
+            self._run(f"cat > {self.root}/runbook.md <<'EOF'\nrm {ledger}\nEOF\ncp {self.root}/x.txt {self.primary}/")
+        self.assertEqual(ledger.read_text(), '{"live": 1}')
+        self.assertIn(f"rm {ledger}", (self.root / "runbook.md").read_text())
+        self.assertEqual((self.primary / "x.txt").read_text(), "x")
+
     def test_managed_memory_and_anneal_state_reject_direct_writes(self):
         anneal_dir = self.primary / "anneal"
         for name, managed in (("ledger.json", {"unit:a": {"state": "act", "I": 0.0, "x": 0.0, "text": "old"}}), ("units.json", {"a": {"text": "old"}})):

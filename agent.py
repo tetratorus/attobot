@@ -343,12 +343,28 @@ def _fenced(path):
         return f"error: {path} holds your own wake triggers; the harness owns them (single-writer fence), so they cannot be overwritten or deleted."
     return None
 
-_BASH_WRITERS = {"rm": 0, "unlink": 0, "shred": 0, "truncate": 0, "touch": 0, "tee": 0, "mv": 0, "cp": -1, "install": -1, "ln": -1}
+_BASH_WRITERS = ("rm", "unlink", "shred", "truncate", "touch", "tee")
 
-def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of common writers, resolved past any `cd`
-    targets, cwd = [], os.getcwd()
+def _copy_targets(name, words):  # cp/mv/install/ln write the destination and, when it is a directory, each source's name inside it
+    srcs, dest, it = [], None, iter(words[1:])
+    for w in it:
+        if w in ("-t", "--target-directory"):
+            dest = next(it, None)
+        elif w.startswith("--target-directory="):
+            dest = w.split("=", 1)[1]
+        elif not w.startswith("-"):
+            srcs.append(w)
+    if dest is None and srcs:
+        dest = srcs.pop()
+    return ([dest] + [os.path.join(dest, os.path.basename(s.rstrip("/"))) for s in srcs] if dest else []) + (srcs if name == "mv" else [])
+
+def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of common writers, resolved past any `cd` in the same (sub)shell
+    targets, cwd, outer, heredoc = [], os.getcwd(), [], None
     at = lambda w: os.path.join(cwd, os.path.expandvars(os.path.expanduser(w)))
     for line in cmd.splitlines():
+        if heredoc is not None:
+            heredoc = None if line.strip() == heredoc else heredoc
+            continue
         try:
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
             lex.whitespace_split = True
@@ -367,13 +383,22 @@ def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of
             if name == "cd":
                 cwd = at(args[0] if args else "~")
             elif name in _BASH_WRITERS:
-                targets += map(at, args[_BASH_WRITERS[name]:])
-            elif name in ("sed", "perl") and any(w.startswith("-i") or w == "--in-place" for w in words):
+                targets += map(at, args)
+            elif name in ("cp", "mv", "install", "ln"):
+                targets += map(at, _copy_targets(name, words))
+            elif name in ("sed", "perl") and any(w.startswith("-i") or w.startswith("--in-place") for w in words):
                 targets += map(at, args)
             elif name == "dd":
                 targets += [at(w[3:]) for w in args if w.startswith("of=")]
             if ">" in t and i + 1 < len(toks):
                 targets.append(at(toks[i + 1]))
+            if t.endswith("<<") and not t.endswith("<<<") and i + 1 < len(toks):
+                heredoc = toks[i + 1].lstrip("-")
+            for ch in t:
+                if ch == "(":
+                    outer.append(cwd)
+                elif ch == ")" and outer:
+                    cwd = outer.pop()
             words = []
     return next((err for t in targets for g in (glob.glob(t) or [t]) if (err := _fenced(g))), None)
 
