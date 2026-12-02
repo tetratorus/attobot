@@ -329,6 +329,9 @@ def _save_artifacts(workspace, artifact_dir, result):
     props = workspace / "agent" / "anneal" / "proposals"
     if props.exists():
         shutil.copytree(props, out / "agent" / "anneal" / "proposals", dirs_exist_ok=True)
+    blobs = workspace / "agent" / "blobs"
+    if blobs.exists():
+        shutil.copytree(blobs, out / "agent" / "blobs", dirs_exist_ok=True)
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
