@@ -665,6 +665,77 @@ time.sleep(60)
         self.assertIn("file_deliverable", out_edit)
         self.assertIn("brief.md", out_edit)
 
+    def test_subconscious_boot_is_silent_until_trigger_arrives(self):
+        import agent
+        import hashlib
+        from unittest import mock
+
+        primary = self.root / "agent_boot"
+        sub = self.root / "subconscious"
+        primary.mkdir()
+        sub.mkdir()
+        (primary / "messages.jsonl").write_text("")
+        (sub / "messages.jsonl").write_text("")
+
+        # Primary boot appends [start] and forces an initial turn (last_hash == "")
+        with mock.patch.object(agent, "AGENT_DIR", str(primary)):
+            self.assertEqual(agent._init_startup_state(), "")
+            self.assertIn("[start]", (primary / "messages.jsonl").read_text())
+
+        # Subconscious boot with empty or idle transcript does NOT append [start] and matches file_hash()
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)):
+            h = agent._init_startup_state()
+            self.assertEqual(h, hashlib.sha256((sub / "messages.jsonl").read_bytes()).hexdigest())
+            self.assertEqual((sub / "messages.jsonl").read_text(), "")
+
+            # Idle trailing assistant reply also stays silent at boot
+            (sub / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "done"}) + "\n")
+            h_idle = agent._init_startup_state()
+            self.assertEqual(h_idle, hashlib.sha256((sub / "messages.jsonl").read_bytes()).hexdigest())
+
+            # Unanswered trigger still wakes on restart
+            with (sub / "messages.jsonl").open("a") as f:
+                f.write(json.dumps({"role": "user", "content": "<system-message>[surprisal digest]</system-message>"}) + "\n")
+            self.assertEqual(agent._init_startup_state(), "")
+
+    def test_high_stakes_ignores_readonly_and_catches_mutations_plus_context_rot(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_hs_rot")
+        primary = self.root / "agent_hs_rot"
+        primary.mkdir()
+        state = self.root / "sub_hs_rot/.surprisal_state.json"
+
+        # 1. Read-only orientation commands inspecting SOUL.md / config.json stay silent (not high_stakes_action)
+        ro_msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r1", "function": {"name": "READ_FILE", "arguments": "{\"path\":\"agent/SOUL.md\"}"}}]},
+            {"role": "tool", "tool_call_id": "r1", "content": "soul"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r2", "function": {"name": "READ_FILE", "arguments": "{\"path\":\"agent/config.json\"}"}}]},
+            {"role": "tool", "tool_call_id": "r2", "content": "{}"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r3", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat agent/SOUL.md && ls -la agent/config.json\"}"}}]},
+            {"role": "tool", "tool_call_id": "r3", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"grep -n model agent/config.json\"}"}}]},
+            {"role": "tool", "tool_call_id": "r4", "content": "ok"},
+        ]
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in ro_msgs))
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+
+        # 2. Mutating SOUL.md / config.json via WRITE_FILE or BASH redirection triggers high_stakes_action
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"echo x >> agent/SOUL.md\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "m1", "content": "ok"}) + "\n")
+        out_mut = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        self.assertIn("high_stakes_action", out_mut)
+        self.assertIn("Transcript:", out_mut)
+
+        # 3. Transcript rot pressure (>= 40 lines) wakes subc with context_rot and exact line count for PRUNE
+        primary_rot = self.root / "agent_rot"
+        primary_rot.mkdir()
+        state_rot = self.root / "sub_rot/.surprisal_state.json"
+        rot_msgs = [{"role": "user", "content": f"<system-message>[start] line {i}</system-message>"} for i in range(42)]
+        (primary_rot / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in rot_msgs))
+        out_rot = sd.compute_digest(primary_dir=str(primary_rot), state_path=str(state_rot), now=2000.0)
+        self.assertIn("context_rot", out_rot)
+        self.assertIn("Transcript: 42 lines", out_rot)
+
 
 if __name__ == "__main__":
     unittest.main()

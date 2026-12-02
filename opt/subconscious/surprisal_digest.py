@@ -15,13 +15,49 @@ import time
 
 SYS_MSG_RE = re.compile(r"^<system-message>(.*)</system-message>$", re.DOTALL)
 STASH_MARKER_RE = re.compile(r"^\d+ lines stashed to \[stash [0-9a-f]+\]")
-HIGH_STAKES_RE = re.compile(
-    r"\b(?:sudo|chmod|chown|billing|invoice|payment)\b|config\.json|SOUL\.md|rm\s+-rf|git\s+push",
+HIGH_STAKES_CMD_RE = re.compile(
+    r"\b(?:sudo|chmod|chown|mkfs|dd|killall|shutdown|reboot)\b|rm\s+-[^\s]*r|git\s+push\b"
+    r"|curl\b.*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\b)",
     re.IGNORECASE,
 )
+SENSITIVE_TARGET_RE = re.compile(
+    r"\b(?:billing|invoice|payment)\b|config\.json|SOUL\.md",
+    re.IGNORECASE,
+)
+MUTATING_CMD_RE = re.compile(
+    r">>?|\b(?:tee|rm|mv|cp|truncate|touch|unlink|curl|wget|ssh|scp|rsync)\b"
+    r"|\b(?:sed|perl)\s+-[^\s]*i|\bpython3?\s+-c|\bgit\s+(?:commit|push|reset|checkout|clean)\b",
+    re.IGNORECASE,
+)
+READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
     r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
 )
+
+
+def _is_high_stakes_call(tname, targs):
+    upper = (tname or "").upper()
+    if upper in READ_ONLY_TOOLS:
+        return False
+    if upper in ("WRITE_FILE", "EDIT_FILE", "SEND_ATTACHMENT"):
+        try:
+            parsed = json.loads(targs)
+            target = str(parsed.get("path") or "") + " " + str(parsed.get("text") or "")
+        except Exception:
+            target = targs or ""
+        return bool(SENSITIVE_TARGET_RE.search(target))
+    if upper == "BASH":
+        try:
+            parsed = json.loads(targs)
+            cmd = str(parsed.get("cmd") or parsed.get("command") or "")
+        except Exception:
+            cmd = targs or ""
+        if HIGH_STAKES_CMD_RE.search(cmd):
+            return True
+        if SENSITIVE_TARGET_RE.search(cmd) and MUTATING_CMD_RE.search(cmd):
+            return True
+        return False
+    return bool(HIGH_STAKES_CMD_RE.search(targs or ""))
 
 
 def _unwrap(content):
@@ -194,6 +230,8 @@ def _compute_signals(
     last_tg_reply_ts=0.0,
     prev_user_sys=False,
     prev_had_tool=False,
+    msg_lines=0,
+    msg_bytes=0,
 ):
     signals = []
     score = 0.0
@@ -283,7 +321,7 @@ def _compute_signals(
                                 pending_deliverables[tc_id] = label
                             else:
                                 file_deliverables.append(label)
-                    if HIGH_STAKES_RE.search(targs):
+                    if _is_high_stakes_call(tname, targs):
                         high_stakes.append(f"{tname}({targs[:60]})")
             else:
                 consecutive_call = None
@@ -318,15 +356,26 @@ def _compute_signals(
     mem_path = primary / "MEMORY.md"
     cfg_path = primary / "config.json"
     mem_limit = 10000
+    context_limit = 400000
     if cfg_path.exists():
         try:
-            mem_limit = int(json.loads(cfg_path.read_text()).get("memory_limit", 10000))
+            cfg_data = json.loads(cfg_path.read_text())
+            mem_limit = int(cfg_data.get("memory_limit", 10000))
+            context_limit = int(cfg_data.get("context_limit", 400000))
         except Exception:
             pass
     if mem_path.exists():
         mem_size = mem_path.stat().st_size
         if mem_limit > 0 and mem_size >= 0.85 * mem_limit:
             add("memory_near_limit", 1.0, f"MEMORY.md {mem_size}/{mem_limit} bytes")
+
+    rot_byte_bar = min(40000, int(0.4 * context_limit)) if context_limit > 0 else 40000
+    if msg_lines >= 40 or (rot_byte_bar > 0 and msg_bytes >= rot_byte_bar):
+        add(
+            "context_rot",
+            1.0,
+            f"messages.jsonl has {msg_lines} lines ({msg_bytes} bytes); prune stale/repetitive spans with PRUNE",
+        )
 
     if outward_attachments:
         add("outward_attachment", 1.2, f"{outward_attachments} SEND_ATTACHMENT call(s)", urgent=True)
@@ -460,6 +509,8 @@ def compute_digest(
         last_tg_reply_ts=state.get("last_tg_reply_ts", 0.0),
         prev_user_sys=prev_user_sys,
         prev_had_tool=prev_had_tool,
+        msg_lines=current_msg_lines,
+        msg_bytes=new_msg_off,
     )
 
     def save_state(new_state):
@@ -500,7 +551,10 @@ def compute_digest(
     save_state(state)
 
     sig_names = ", ".join(s[0] for s in signals)
-    out = [f"[surprisal digest] score={score:.2f} threshold={threshold:.2f} noop_wakes={noop_wakes} signals={sig_names}"]
+    out = [
+        f"[surprisal digest] score={score:.2f} threshold={threshold:.2f} noop_wakes={noop_wakes} signals={sig_names}",
+        f"Transcript: {current_msg_lines} lines ({new_msg_off} bytes)",
+    ]
     out.append("Signals:")
     for name, w, detail in signals:
         out.append(f"- {name} (+{w}): {detail}")

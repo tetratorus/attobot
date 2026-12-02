@@ -808,6 +808,20 @@ def fatal(message):
     sys.exit(78)
 
 
+def _init_startup_state():
+    path = pathlib.Path(f"{AGENT_DIR}/messages.jsonl")
+    if _is_subconscious():
+        msgs = load_messages()
+        if not msgs or (msgs[-1].get("role") == "assistant" and not msgs[-1].get("tool_calls")):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        return ""
+    append_msg(
+        {"role": "user", "content": f"<system-message>[start] multimodal_support={CFG['multimodal_support']} provider={CFG['provider'] or 'openai_compat'}</system-message>"},
+        agent_dir=AGENT_DIR,
+    )
+    return ""  # force a first turn on startup
+
+
 def main():
     config_path = pathlib.Path(f"{AGENT_DIR}/config.json")
     if not config_path.exists():
@@ -855,12 +869,11 @@ def main():
         start_chat()
     start_triggers()
     start_inbox()
-    append_msg({"role": "user", "content": f"<system-message>[start] multimodal_support={CFG['multimodal_support']} provider={CFG['provider'] or 'openai_compat'}</system-message>"})
 
     def file_hash():
         return hashlib.sha256(pathlib.Path(f"{AGENT_DIR}/messages.jsonl").read_bytes()).hexdigest()
 
-    last_hash = ""  # force a first turn on startup
+    last_hash = _init_startup_state()
     owe_turn = False
     while True:
         if not owe_turn and file_hash() == last_hash:
