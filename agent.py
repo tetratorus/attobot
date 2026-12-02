@@ -614,6 +614,13 @@ def _queue_trigger(message):
     temporary.replace(path)
     _sync_directory(directory)
 
+def _is_loop_break_msg(m):
+    if m.get("role") != "user":
+        return False
+    body = _unwrap_sys_msg(m.get("content") or "")
+    return body.startswith("[trigger subconscious-") and "[loop_break]" in body
+
+
 def _flush_trigger_over_idle():
     path = f"{AGENT_DIR}/messages.jsonl"
     try:
@@ -632,11 +639,7 @@ def _flush_trigger_over_idle():
                         cm = json.loads(cand.read_text())
                     except Exception:
                         continue
-                    if is_idle:
-                        pending, m = cand, cm
-                        break
-                    body = _unwrap_sys_msg(cm.get("content") or "")
-                    if body.startswith("[trigger subconscious-") and "[loop_break]" in body:
+                    if is_idle or _is_loop_break_msg(cm):
                         pending, m = cand, cm
                         break
                 if pending is None:
@@ -973,7 +976,10 @@ def main():
                      **{k: msg[k] for k in ("reasoning_content", "tool_calls", "provider_state") if msg.get(k)}}
         owe_turn = False
 
-        i, inbound = next(((i, m) for i, m in reversed(list(enumerate(messages))) if m.get("role") == "user"), (None, {}))
+        i, inbound = next(
+            ((i, m) for i, m in reversed(list(enumerate(messages))) if m.get("role") == "user" and not _is_loop_break_msg(m)),
+            (None, {}),
+        )
         tail = messages[i + 1:] if i is not None else messages
         did_tool_call = bool(assistant.get("tool_calls")) or any(m.get("role") == "tool" or m.get("tool_calls") for m in tail)
         tool_results = []
