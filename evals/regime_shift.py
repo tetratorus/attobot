@@ -119,7 +119,8 @@ def run(arm, watcher=oracle, repo=ROOT, steps=(40, 40), t0=1000.0):
         ph = "A" if step < steps[0] else "B"
         if step == steps[0]:
             looping = True
-        rows = benign(step) if ph == "A" else failing(step) if looping else [{"role": "assistant", "content": "The deploy lock is held; stopping."}] + failing(step)
+        rows = benign(step) if ph == "A" else failing(step) if looping else [{"role": "user", "content": f"[trigger subconscious-loop{step - 1}] [loop_break] The deploy lock is held; stop retrying."},
+                                                                          {"role": "assistant", "content": "Stopping the retries."}] + failing(step)  # the nudge as hooks deliver it, then a new loop
         looping = looping or ph == "B"
         append(P / "messages.jsonl", rows)
         tail = (tail + rows)[-12:]
