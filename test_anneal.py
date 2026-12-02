@@ -420,5 +420,70 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual(json.loads((self.primary / "anneal" / "units.json").read_text())["uA"]["text"], "Merged AB rule.")
 
 
+
+class UnifiedLedgerTests(unittest.TestCase):
+    def test_action_credits_only_signals_it_answers(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sd_credit", pathlib.Path(__file__).parent / "opt/subconscious/surprisal_digest.py")
+        sd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sd)
+        law, ledger = sd._load_law(), {}
+        for sig in ("tool_loop", "outward_attachment"):
+            law.ledger_choose(ledger, "wake:" + sig, prior=(8.0, 0.0), bounded=False, ctx={"ts": 1.0})
+        ev = [{"ts": 2.0, "kind": "nudge", "materiality": "loop_break"}]
+        res = {sig: sd._settle(law, ledger, "wake:" + sig, ledger["wake:" + sig]["open"], set(), False, True, True, ev, 0, 1)
+               for sig in ("tool_loop", "outward_attachment")}
+        self.assertEqual(res["tool_loop"]["v"], 1.0)
+        self.assertEqual(res["outward_attachment"]["v"], 0.0)
+
+    def setUp(self):
+        self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
+
+    def _run(self, ledger, key, world, n, rng, prior=(8.0, 0.0)):
+        acts = 0
+        for _ in range(n):
+            arm = self.law.ledger_choose(ledger, key, prior=prior, rng=rng)
+            acts += arm == "act"
+            self.law.ledger_settle(ledger, key, world(arm, rng))
+        return acts
+
+    def test_noop_wakes_teach_rest_and_failures_teach_waking_again(self):
+        import random
+        rng = random.Random(7)
+        ledger = {}
+        quiet = lambda arm, r: 0.0 if arm == "act" else 1.0  # waking never pays; doing nothing resolves
+        early = self._run(ledger, "wake:x", quiet, 20, rng)
+        late = self._run(ledger, "wake:x", quiet, 200, rng)
+        self.assertLess(late / 200.0, 0.15)
+        self.assertGreater(early, late / 10.0)
+        failing = lambda arm, r: (1.0 if arm == "act" else 0.0)  # the world changed: waking now pays
+        self._run(ledger, "wake:x", failing, 60, rng)
+        recovered = self._run(ledger, "wake:x", failing, 100, rng)
+        self.assertGreater(recovered / 100.0, 0.85)
+
+    def test_null_element_does_not_harden_and_unbounded_never_rests(self):
+        import random
+        rng = random.Random(11)
+        ledger = {}
+        coin = lambda arm, r: float(r.random() < 0.5)
+        acts = self._run(ledger, "wake:null", coin, 400, rng, prior=(0.0, 0.0))
+        self.assertTrue(80 < acts < 320)
+        el = {"act": self.law._arm(0, 100), "rest": self.law._arm(100, 0)}
+        ledger["wake:fence"] = el
+        self.assertEqual(self.law.ledger_choose(ledger, "wake:fence", bounded=False, rng=rng), "act")
+
+    def test_settle_without_open_occasion_is_noop_and_reheat_restarts_counts(self):
+        ledger = {}
+        self.assertIsNone(self.law.ledger_settle(ledger, "wake:y", 1.0))
+        self.law.ledger_choose(ledger, "wake:y", prior=(0.0, 0.0))
+        res = self.law.ledger_settle(ledger, "wake:y", 1.0)
+        self.assertEqual(res["v"], 1.0)
+        arm = ledger["wake:y"][res["arm"]]
+        arm["up"] = [1e9] * len(arm["up"])
+        self.law.ledger_choose(ledger, "wake:y", prior=(0.0, 0.0), rng=type("R", (), {"betavariate": lambda self, a, b: a / (a + b)})())
+        out = self.law.ledger_settle(ledger, "wake:y", 1.0)
+        arm = ledger["wake:y"][out["arm"]]
+        self.assertEqual((arm["w"], arm["l"]), (1.0, 0.0))
+
 if __name__ == "__main__":
     unittest.main()
