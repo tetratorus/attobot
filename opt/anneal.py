@@ -382,6 +382,12 @@ def run_pass(agent_dir, memory_limit=10000):
                     f.write(json.dumps(row) + "\n")
             edits_state["events_offset"] = events_path.stat().st_size
         if units or managed:
+            if not managed and (mem_path := adir / "MEMORY.md").is_file():
+                for idx, raw_ln in enumerate(mem_path.read_text().splitlines(), 1):
+                    txt = raw_ln.strip().lstrip("-").strip() if raw_ln.strip().startswith("- ") else raw_ln.strip()
+                    if txt and all(u["text"] != txt for u in units.values()):
+                        uid = f"legacy-{idx}-{hashlib.sha256(txt.encode()).hexdigest()[:6]}"
+                        units[uid] = _make_unit(uid, txt, now=0.0)
             rendered, rhash = render_memory(adir, units, memory_limit=memory_limit, stats=stats)
             stats["memory_chars"], stats["render_hash"] = len(rendered), rhash
             _write_json(units_path, units)

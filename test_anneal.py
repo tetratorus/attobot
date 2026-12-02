@@ -342,7 +342,9 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             t.join()
         self.assertEqual(errs, [])
         units = json.loads((self.primary / "anneal" / "units.json").read_text())
-        self.assertEqual(len(units), 5)
+        # 5 owner orders + 1 bootstrapped pre-existing manual note from MEMORY.md
+        self.assertEqual(len(units), 6)
+        self.assertIn("manual user note", (self.primary / "MEMORY.md").read_text())
 
         # CLI entrypoint works
         out = subprocess.check_output([sys.executable, str(pathlib.Path(__file__).resolve().parent / "opt" / "anneal.py"), str(self.primary)], text=True)
