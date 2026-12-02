@@ -471,7 +471,7 @@ def _watcher_state(subc_dir):
     return _assistant_count(rows), idle
 
 
-def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None, flying=(), stashed=None):
+def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None, flying=(), stashed=None, stuck=False):
     sig = key.split(":", 1)[1]
     anchored, pressure = sig in OWNER_ANCHORED, sig in ANSWERS["prune"]
 
@@ -502,7 +502,7 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
         return law.settle(ledger, key, 1.0 - cost / 2.0 if paid else 0.0)  # v = (1 + d)/2: a resolved deviation beats a reverse left at 0 by d = 1 - cost
     if anchored:
         return None if verdict is None else law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
-    if errors_now or (sig in present and (pressure or not active)):  # pressure is the cost itself; else stuck: it outlived a slice the primary never finished
+    if errors_now or (sig in present and (pressure or stuck or not active)):  # pressure is the cost itself; else stuck: the slice ends mid-turn, or the primary never finished a turn
         return law.settle(ledger, key, 0.0)
     return law.settle(ledger, key, 1.0) if active else None  # moved on: its own detector re-firing on new work is no outcome
 
@@ -600,7 +600,7 @@ def compute_digest(
     ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns, "stuck": stuck}
     with law.ledger(primary) as ledger:
         for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, finished, grew, events, watcher_turns, primary_turns, verdict, flying, stashed)
+            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, finished, grew, events, watcher_turns, primary_turns, verdict, flying, stashed, stuck=stuck)
             if res is not None:
                 settled.append((key, res))
             elif key[5:] in OWNER_ANCHORED and key[5:] in present:

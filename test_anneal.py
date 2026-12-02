@@ -947,6 +947,9 @@ class RegimeShiftFalsificationTests(unittest.TestCase):
         ledger["wake:memory_near_limit"] = {"state": "rest", "I": 8.0, "x": 0.0, "open": {"arm": "rest", "ts": 1.0}}
         res = sd._settle(law, ledger, "wake:memory_near_limit", ledger["wake:memory_near_limit"]["open"], {"memory_near_limit"}, False, True, True, [], 0, 1)
         self.assertEqual(res["v"], 0.0)  # a pressure signature is the cost itself: finished replies do not excuse it
+        ledger["wake:tool_loop"] = {"state": "rest", "I": 8.0, "x": 0.0, "open": {"arm": "rest", "ts": 1.0}}
+        res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], {"tool_loop"}, False, True, True, [], 0, 1, stuck=True)
+        self.assertEqual(res["v"], 0.0)  # a heartbeat ack earlier in the slice does not excuse a loop it ends stuck in
         loop = [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "BASH", "arguments": "{}"}}]},
                 {"role": "tool", "tool_call_id": "c", "content": "pending"}]
         nudged = loop + [{"role": "user", "content": "[trigger subconscious-loop] [loop_break] stop"}, {"role": "assistant", "content": "Stopping."}] + loop
