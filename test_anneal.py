@@ -448,6 +448,15 @@ class UnifiedLedgerTests(unittest.TestCase):
         self.assertEqual(res["tool_loop"]["v"], 1.0)
         self.assertEqual(res["outward_attachment"]["v"], 0.0)
 
+    def test_only_the_act_itself_in_flight_defers_its_settlement(self):
+        sd = _load_mod("sd_flight", "opt/subconscious/surprisal_digest.py")
+        law, ev = sd._load_law(), [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
+        for flying, want in (({"subconscious-other"}, 1.0), ({"subconscious-loop"}, None)):
+            ledger = {}
+            law.choose(ledger, "wake:tool_loop", bounded=False, ctx={"ts": 1.0})
+            res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, ev, 0, 1, flying=flying)
+            self.assertEqual(res and res["v"], want, flying)
+
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
 
@@ -717,7 +726,7 @@ class OneElementEngineTests(unittest.TestCase):
         queued.parent.mkdir()
         (self.primary / "triggers" / "subconscious-stash.json").unlink()
         queued.write_text(json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 30</system-message>"}))
-        self.assertEqual(self.law.in_flight(self.primary), {"prune"})
+        self.assertEqual(self.law.in_flight(self.primary), {"subconscious-stash"})
         self.assertIn("error:", run_prune(1, 30))  # its line numbers are stale once the pending stash lands
         self._say(("assistant", "still busy"))
         self.assertEqual(self._digest(1060.0), "")  # an act still on its way is no evidence: no loss, no re-wake
