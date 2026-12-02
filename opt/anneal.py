@@ -141,7 +141,7 @@ def settle(ledger, key, v=None, arm=None, bits=None, trial=False, d=None):
         el.update(state="rest" if el["state"] == "act" else "act", I=el["x"], x=0.0, n=0)
     elif turn:
         el["I"], el["x"] = el["I"] - el["x"], 0.0
-    return {**op, "d": round(d, 3), "turn": turn}
+    return {**op, "d": round(d, 3), "v": round((1.0 + d) / 2.0, 3), "turn": turn}  # v for digests copied before d
 
 def bar(el, bits=None):
     """The heat a change of el needs: b + log2(1 + I), plus the telescoping restart term of an edit restarted j times."""

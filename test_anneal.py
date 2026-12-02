@@ -1050,6 +1050,7 @@ class RegimeShiftFalsificationTests(unittest.TestCase):
             return res, ledger["wake:context_rot"]
         res, el = prune(relieved=True)  # the pressure returned only after the relief it bought
         self.assertAlmostEqual(res["d"], 0.4)  # (1 - 0.6) - 0: it beat a reverse that relieves nothing for free
+        self.assertAlmostEqual(res["v"], 0.7)  # a digest copied before d still reads v = (1 + d)/2
         self.assertEqual((el["state"], el["x"]), ("act", 0.0))
         self.assertAlmostEqual(el["I"], 8.0 - math.log2(1 - 0.4 / 2))  # banked as inertia, never heat toward rest
         half = {"wake:p": {"state": "act", "I": 8.0, "x": 0.0}}
