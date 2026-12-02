@@ -881,6 +881,43 @@ time.sleep(60)
         self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
 
 
+class StashDirectiveTests(unittest.TestCase):
+    def test_directive_stays_in_the_transcript_until_its_stash_lands(self):
+        from unittest import mock
+        import agent
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "messages.jsonl"
+            rows = [{"role": "assistant", "content": f"step {i}"} for i in range(4)]
+            rows.append({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 2</system-message>"})
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            seen = []
+            with mock.patch.object(agent, "AGENT_DIR", d), mock.patch.object(agent, "life"), \
+                    mock.patch.object(agent, "stash_messages", lambda a, drop=None: seen.append((a, "STASH_MESSAGE" in path.read_text()))):
+                agent._exec_stash_directive("1 2")
+            self.assertEqual(seen, [({"start": 1, "end": 2}, True)])
+            self.assertNotIn("STASH_MESSAGE", path.read_text())
+
+    def test_directive_leaves_in_its_stash_rewrite_and_all_covers_every_turn(self):
+        from unittest import mock
+        import agent
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "messages.jsonl"
+            pathlib.Path(d, "blobs").mkdir()
+            rows = [{"role": "assistant", "content": f"step {i} " * 20} for i in range(4)]
+            rows.append({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: all</system-message>"})
+            rows.append({"role": "assistant", "content": "after " * 20})
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            writes, rewrite = [], agent._rewrite_messages
+            def spy(f, text):
+                writes.append(text)
+                return rewrite(f, text)
+            with mock.patch.object(agent, "AGENT_DIR", d), mock.patch.object(agent, "BLOB_DIR", f"{d}/blobs"), mock.patch.object(agent, "life"), \
+                    mock.patch.object(agent, "llm", return_value={"content": "s"}), mock.patch.object(agent, "_rewrite_messages", spy):
+                agent._exec_stash_directive("all")
+            self.assertNotIn("STASH_MESSAGE", writes[0])  # gone in the stash's own rewrite: a restart cannot replay it
+            self.assertEqual(len(path.read_text().splitlines()), 1)  # nothing left active, the turn after the directive included
+
+
 class SingleWriterFenceTests(unittest.TestCase):
     def setUp(self):
         import agent

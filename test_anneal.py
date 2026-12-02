@@ -448,6 +448,44 @@ class UnifiedLedgerTests(unittest.TestCase):
         self.assertEqual(res["tool_loop"]["v"], 1.0)
         self.assertEqual(res["outward_attachment"]["v"], 0.0)
 
+    def test_only_the_act_itself_in_flight_defers_its_settlement(self):
+        sd = _load_mod("sd_flight", "opt/subconscious/surprisal_digest.py")
+        law, ev = sd._load_law(), [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
+        ev.append({"ts": 3.0, "kind": "nudge", "name": "subconscious-loop2", "materiality": "loop_break"})
+        for flying, want in (({"subconscious-other"}, 1.0), ({"subconscious-loop"}, None), ({"subconscious-loop2"}, None)):
+            ledger = {}
+            law.choose(ledger, "wake:tool_loop", bounded=False, ctx={"ts": 1.0})
+            res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, ev, 0, 1, flying=flying)
+            self.assertEqual(res and res["v"], want, flying)
+
+    def test_only_a_delivered_stash_directive_is_in_flight(self):
+        with tempfile.TemporaryDirectory() as d:
+            quote = "[trigger subconscious-stash] STASH_MESSAGE: 1 30"
+            rows = [{"role": "assistant", "content": f"I saw {quote}"}, {"role": "tool", "content": quote}]
+            (pathlib.Path(d) / "messages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            self.assertEqual(self.law.in_flight(d), set())
+            with open(pathlib.Path(d) / "messages.jsonl", "a") as f:
+                f.write(json.dumps({"role": "user", "content": f"<system-message>{quote}</system-message>"}) + "\n")
+            self.assertEqual(self.law.in_flight(d), {"subconscious-stash"})
+
+    def test_owner_verdict_settles_even_while_the_act_is_queued(self):
+        sd = _load_mod("sd_verdict_flight", "opt/subconscious/surprisal_digest.py")
+        law, ledger = sd._load_law(), {}
+        law.choose(ledger, "wake:outward_reply", bounded=False, ctx={"ts": 1.0})
+        ev = [{"ts": 2.0, "kind": "escalate", "name": "escalate-x"}]
+        res = sd._settle(law, ledger, "wake:outward_reply", ledger["wake:outward_reply"]["open"], set(), False, True, True, ev, 0, 1,
+                         verdict="confirmed", flying={"escalate-x"})
+        self.assertEqual(res["v"], 1.0)
+
+    def test_an_act_keeps_its_credit_after_its_event_leaves_the_window(self):
+        sd = _load_mod("sd_window", "opt/subconscious/surprisal_digest.py")
+        law, ledger = sd._load_law(), {}
+        law.choose(ledger, "wake:tool_loop", bounded=False, ctx={"ts": 1.0})
+        ev = [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
+        self.assertIsNone(sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, False, ev, 0, 1))
+        res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, [], 0, 1)
+        self.assertEqual(res["v"], 1.0)
+
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
 
@@ -652,12 +690,13 @@ class OneElementEngineTests(unittest.TestCase):
     def test_owner_verdict_detects_corrections_and_moves_on(self):
         for text in ("That's wrong", "no, it's $149", "it's $149, not $99", "You said Tuesday", "stop pinging me", "Incorrect total",
                      "That isn't right", "that\u2019s not correct", "Not quite right", "I meant Friday", "It should say $149",
-                     "please revert that", "not exactly what I asked for", "there's a typo in the total"):
+                     "please revert that", "not exactly what I asked for", "there's a typo in the total", "please fix the typo",
+                     "You haven't fixed the typo", "You fixed the wrong typo"):
             self.assertEqual(self.law.owner_verdict([{"role": "user", "content": f"[telegram 1] {text}"}]), "corrected", text)
         for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?",
                      "That's right", "that\u2019s correct", "It's true", "this is accurate", "Exactly right", "Correct!",
                      "you got it", "You made my day", "should be fine", "don't stop", "nothing wrong with it",
-                     "No doubt, ship it", "no mistakes, thanks"):
+                     "No doubt, ship it", "no mistakes, thanks", "Thanks for fixing those mistakes", "you fixed the typo, great"):
             self.assertEqual(self.law.owner_verdict([{"role": "assistant", "content": text}, {"role": "user", "content": f"<system-message>[telegram 2] {text}</system-message>"}]), "confirmed", text)
         self.assertIsNone(self.law.owner_verdict([{"role": "assistant", "content": "It is $99."}, {"role": "user", "content": "[trigger heartbeat] ping"}]))
 
@@ -703,7 +742,7 @@ class OneElementEngineTests(unittest.TestCase):
         def land(n, h):  # the primary executes the directive: n lines become one stash marker
             for t in (self.primary / "triggers").glob("*.json"):
                 t.unlink()
-            rows = (self.primary / "messages.jsonl").read_text().splitlines()
+            rows = [r for r in (self.primary / "messages.jsonl").read_text().splitlines() if "STASH_MESSAGE" not in r]
             (self.primary / "blobs").mkdir(exist_ok=True)
             (self.primary / "blobs" / h).write_text("stashed lines")
             marker = json.dumps({"role": "user", "content": f"<system-message>\n{n} lines stashed to [stash {h}]. \nsummary: s</system-message>"})
@@ -716,14 +755,20 @@ class OneElementEngineTests(unittest.TestCase):
         queued = self.primary / "trigger-queue" / "001.json"  # the primary is busy: the directive waits in its queue
         queued.parent.mkdir()
         (self.primary / "triggers" / "subconscious-stash.json").unlink()
-        queued.write_text(json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 30</system-message>"}))
-        self.assertEqual(self.law.in_flight(self.primary), {"prune"})
+        directive = json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 30</system-message>"})
+        queued.write_text(directive)
+        self.assertEqual(self.law.in_flight(self.primary), {"subconscious-stash"})
         self.assertIn("error:", run_prune(1, 30))  # its line numbers are stale once the pending stash lands
         self._say(("assistant", "still busy"))
         self.assertEqual(self._digest(1060.0), "")  # an act still on its way is no evidence: no loss, no re-wake
         self.assertEqual(self._ledger()["wake:context_rot"]["x"], 0.0)
 
-        queued.unlink()
+        queued.unlink()  # delivered: the directive stays in the transcript while its stash runs
+        with open(self.primary / "messages.jsonl", "a") as f:
+            f.write(directive + "\n")
+        self.assertEqual(self.law.in_flight(self.primary), {"subconscious-stash"})
+        self.assertEqual(self._digest(1090.0), "")
+        self.assertEqual(self._ledger()["wake:context_rot"]["x"], 0.0)
         land(30, "aaaaaaaaaaaa")
         self._digest(1120.0)
         self.assertTrue(self._ledger()["wake:context_rot"]["open"]["relieved"])  # removing its own signature proves nothing yet

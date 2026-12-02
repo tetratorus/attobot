@@ -324,8 +324,9 @@ def web_fetch(args):
     except Exception as e:
         return f"fetch error: {e}"
 
-def stash_messages(args):
+def stash_messages(args, drop=None):
     path = args.get("path") or f"{AGENT_DIR}/messages.jsonl"
+    keep = lambda rows: [r for r in rows if not (drop and drop(_msg(r)))]
 
     with _message_file(path) as f:
         lines = f.read().splitlines()
@@ -345,7 +346,7 @@ def stash_messages(args):
     if s >= e:
         return "nothing safe to stash"
 
-    target = "\n".join(lines[s:e])
+    target = "\n".join(keep(lines[s:e]))
     try:
         response = llm(
             [{"role": "user", "content": "Summarize this conversation segment in 1 paragraph. Be terse, factual. Plain text only; do not emit tool calls or XML/JSON markup.\n\n" + target}],
@@ -369,7 +370,7 @@ def stash_messages(args):
         current = f.read().splitlines()
         if current[:n] != lines:
             return "stash failed because target range no longer in file (file was modified)"
-        _rewrite_messages(f, "\n".join(current[:s] + [placeholder] + current[e:]) + "\n")
+        _rewrite_messages(f, "\n".join(keep(current[:s]) + [placeholder] + keep(current[e:])) + "\n")
     return f"{count} lines stashed to {marker}"
 
 TOOLS = [
@@ -649,18 +650,21 @@ def _stash_directive_arg(content):
 
 def _exec_stash_directive(arg):
     path = f"{AGENT_DIR}/messages.jsonl"
+    directive = lambda m: m.get("role") == "user" and _stash_directive_arg(m.get("content") or "") is not None
     with _message_file(path) as f:
-        msgs = [json.loads(ln) for ln in f.read().splitlines()]
-        kept = [m for m in msgs if not (m.get("role") == "user" and _stash_directive_arg(m.get("content") or "") is not None)]
-        _rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in kept))
-        n = len(kept)
+        n = len(f.read().splitlines())
     p = arg.split() if arg else []
-    if arg == "all" and n > 1:
-        stash_messages({"start": 1, "end": n})
-    elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-        stash_messages({"start": int(p[0]), "end": int(p[1])})
-    else:
-        stash_messages({})
+    try:  # the directive leaves in its stash's own rewrite: in flight until then, never replayed after
+        if arg == "all" and n > 1:
+            stash_messages({"start": 1, "end": n}, drop=directive)
+        elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
+            stash_messages({"start": int(p[0]), "end": int(p[1])}, drop=directive)
+        else:
+            stash_messages({}, drop=directive)
+    finally:  # a stash that did not land leaves nothing to replay either
+        with _message_file(path) as f:
+            msgs = [json.loads(ln) for ln in f.read().splitlines()]
+            _rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in msgs if not directive(m)))
     life(f"[stash directive] {arg or 'default'}")
 
 # ---------- main loop ----------

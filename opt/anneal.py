@@ -37,11 +37,13 @@ def owner_verdict(messages):
     for m in messages:
         body = re.sub(r"^<system-message>|</system-message>$", "", str(m.get("content") or "")) if isinstance(m, dict) and m.get("role") == "user" else ""
         if body.startswith("[telegram "):
-            return "corrected" if OWNER_CORRECTION_RE.search(body.split("]", 1)[-1].replace("\u2019", "'")) else "confirmed"
+            text = OWNER_PRAISED_FIX_RE.sub("", body.split("]", 1)[-1].replace("\u2019", "'"))
+            return "corrected" if OWNER_CORRECTION_RE.search(text) else "confirmed"
     return None
+OWNER_PRAISED_FIX_RE = re.compile(r"(?<!n't )(?<!not )(?<!never )\bfix(?:ed|ing)\s+(?:(?:the|those|these|that|this|my|all|a|some)\s+)?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # praise for a repair, not a correction
 
 def in_flight(primary):
-    """Acts still on their way to the primary (trigger file or queue): none has had a chance to work yet."""
+    """Trigger names of acts still on their way to the primary (trigger file, queue, or a stash directive not yet landed)."""
     primary, names = pathlib.Path(primary), []
     names += [t.stem for t in (primary / "triggers").glob("*.json")]
     for q in (primary / "trigger-queue").glob("*.json"):
@@ -49,8 +51,18 @@ def in_flight(primary):
             names += re.findall(r"\[trigger ([^\]\s]+)\]", json.loads(q.read_text()).get("content") or "")
         except (OSError, ValueError, AttributeError):
             continue
-    return {"prune" if n == "subconscious-stash" else "nudge" if n.startswith("subconscious-") else "escalate"
-            for n in names if n.startswith(("subconscious-", "escalate-"))}
+    try:
+        rows = [ln for ln in (primary / "messages.jsonl").read_text(errors="replace").splitlines() if "STASH_MESSAGE:" in ln]
+    except OSError:
+        rows = []
+    for ln in rows:  # a delivered directive, never a quote of one in a reply or tool output
+        try:
+            m = json.loads(ln)
+            hit = m.get("role") == "user" and re.match(r"(?:<system-message>)?\s*\[trigger ([^\]\s]+)\]\s*STASH_MESSAGE:", str(m.get("content") or ""))
+        except (ValueError, AttributeError):
+            continue
+        names += [hit.group(1)] if hit else []
+    return {n for n in names if n.startswith(("subconscious-", "escalate-"))}
 
 def _read_json(path, default):
     try:

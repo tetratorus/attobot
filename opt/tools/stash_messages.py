@@ -37,7 +37,7 @@ def run(args):
     name = "subconscious-stash"
     trigger_path = tdir / f"{name}.json"
     law = agent._load_module("_attobot_anneal_law", pathlib.Path(agent.__file__).resolve().parent / "opt" / "anneal.py")
-    if "prune" in law.in_flight(primary):  # line numbers are only valid against the file the pending stash will rewrite
+    if name in law.in_flight(primary):  # line numbers are only valid against the file the pending stash will rewrite
         return (
             "error: a PRUNE trigger is already pending for the primary; do not thrash PRUNE — "
             "if the primary is stuck in a tool loop, call NUDGE(materiality='loop_break') instead"
