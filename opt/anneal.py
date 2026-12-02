@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """One annealing law for every adaptive element of attobot (files/memory-annealing/unified-annealing.md).
 
-Every element (wake, escalation, guidance unit, edit, fence) is `act` vs its standing reverse `rest` in
-agent/anneal/ledger.json. choose: a fence acts, a free element draws, a costly one runs its shipped arm.
-settle: Beta counts plus heat; heat past 2^bits x its null expectation reheats a free arm or switches a costly
-element's shipped arm. Inertia is the shipped arm's evidence. MEMORY.md renders live units' shipped text only.
+Every element (wake, escalation, guidance unit, edit, fence) is a current state, `act` or its standing
+reverse `rest` (doing nothing, or the coarser form), with inertia I (challenges survived) and heat x (log2
+evidence that the reverse beats it), kept in agent/anneal/ledger.json. choose runs the current state (a
+fence always acts); settle scores it. Past bits + log2(1 + I) the reverse takes over; below -bits the current
+state has survived a challenge. Either resolution adds one to I. MEMORY.md renders live units' text only.
 """
-import contextlib, fcntl, hashlib, json, math, pathlib, random, re, sys, time
+import contextlib, fcntl, hashlib, json, math, pathlib, re, sys, time
 
-LAMBDAS = tuple(i / 20.0 for i in range(1, 20))
-REGIME_BITS = {"D": 1, "P": 3, "F": 8, "E": 8}
-HEAT_BITS = 10
+REGIME_BITS = {"D": 0, "P": 3, "F": 8, "E": 8}
+FREE_BITS = 1
 OWNER_START_INERTIA, HIGH_INERTIA_BAR = 8.0, 4.0
 KAPPA_PER_100_TOK, KAPPA_CAP = 0.02, 0.05
 
@@ -48,9 +48,11 @@ def _write_json(path, data):
 
 def load_ledger(path):
     data = _read_json(pathlib.Path(path), {})
-    for el in data.values():
-        if isinstance(el, dict) and "act" in el:
-            el.update({x: {**_arm(), **(el.get(x) or {})} for x in ("act", "rest")})
+    for el in data.values():  # an older two-armed element keeps its current arm's wins as inertia
+        if isinstance(el, dict) and "state" not in el and isinstance(el.get("act"), dict):
+            s = el.pop("ship", None) or "act"
+            arms = {a: el.pop(a, None) or {} for a in ("act", "rest")}
+            el.update(state=s, I=float(arms[s].get("w", 0.0)), x=0.0)
     return data
 
 @contextlib.contextmanager
@@ -65,77 +67,44 @@ def ledger(agent_dir):
 
 # ---------- the law ----------
 
-def _arm(w=0.0, l=0.0):
-    return {"w": float(w), "l": float(l), "up": [0.0] * len(LAMBDAS), "down": [0.0] * len(LAMBDAS)}
-
-def n(arm):
-    return round(arm["w"] + arm["l"], 9)
-
-def _heat(s, d, rho):
-    for i, lam in enumerate(LAMBDAS):
-        s[i] = min(1e12, (rho + s[i]) * max(1e-9, 1.0 + lam * d))
-    return sum(s) / len(s)
-
-def element(ledger, key, prior=(OWNER_START_INERTIA, 0.0), **fields):
+def element(ledger, key, I=OWNER_START_INERTIA, state="act", **fields):
     el = ledger.get(key)
-    if not isinstance(el, dict) or "act" not in el:
-        a, r = prior if isinstance(prior, (tuple, list)) else (prior, 0.0)
-        el = ledger[key] = {"act": _arm(w=a), "rest": _arm(w=r), **fields}
+    if not isinstance(el, dict) or "state" not in el:
+        el = ledger[key] = {"state": state, "I": float(I), "x": 0.0, **fields}
     return el
 
-def mean(ledger, key, arm="act", prior=(OWNER_START_INERTIA, 0.0)):
-    a = element(ledger, key, prior)[arm]
-    return (1.0 + a["w"]) / (2.0 + n(a))
-
 def inertia(el):
-    return n(el[el.get("ship") or "act"])
+    return float(el.get("I", 0.0))
 
-def switch(el, to):
-    old = el.get("ship") or "act"
-    if old != to:
-        el[to], el[old], el["ship"] = _arm(el[to]["w"] + el[old]["w"], el[to]["l"] + el[old]["l"]), _arm(), to
+def choose(ledger, key, I=OWNER_START_INERTIA, state="act", bounded=True, ctx=None):
+    """Run the current state. A fence (unbounded downside) always acts: its reverse is never tried live."""
+    el = element(ledger, key, I, state)
+    el["open"] = {"arm": el["state"] if bounded else "act", **(ctx or {})}
+    return el["open"]["arm"]
 
-def choose(ledger, key, prior=(OWNER_START_INERTIA, 0.0), bounded=True, rng=random, ctx=None):
-    el = element(ledger, key, prior)
-    arm = el.get("ship") or "act"
-    if bounded and not el.get("ship"):
-        draw = lambda a: rng.betavariate(1.0 + a["w"], 1.0 + a["l"])
-        arm = "rest" if draw(el["rest"]) > draw(el["act"]) else "act"
-    el["open"] = {"arm": arm, **(ctx or {})}
-    return arm
-
-def settle(ledger, key, v, arm=None, base=None, bits=None):
-    """Score `arm` (default: the open draw). Heat sums admissible change points: every occasion for a standing
-    arm, only the first since it was set aside for a rival (K+)."""
+def settle(ledger, key, v, arm=None, bits=None):
+    """Score the arm that ran (default: the open occasion) at value v in [0, 1], its reverse at 1 - v."""
     el = ledger.get(key) or {}
     op = el.pop("open", None) if arm is None else {"arm": arm}
-    if not op or op.get("arm") not in el:
+    if not op or "state" not in el:
         return None
-    x, ship, v = op["arm"], el.get("ship"), max(0.0, min(1.0, float(v)))
-    a, standing = el[x], ship in (None, x)
-    p = (1.0 + a["w"]) / (2.0 + n(a)) if base is None else float(base)
-    rho = 1.0 if standing or not any(a["up"]) else 0.0
-    up, down = _heat(a["up"], v - p, rho), _heat(a["down"], p - v, rho)
-    a["w"], a["l"] = a["w"] + v, a["l"] + 1.0 - v
-    j = int(el.get("j", 0))
-    bar = 2.0 ** (el.get("bits", HEAT_BITS) if bits is None else bits) * (j + 1) * (j + 2) / 2.0 * ((1.0 + n(a)) if standing else 1.0)
-    turn = "up" if up >= bar else "down" if down >= bar else None
-    if turn and ship is None:
-        el[x] = _arm(v, 1.0 - v)
-    elif turn and (x == ship) == (turn == "down"):
-        switch(el, "rest" if ship == "act" else "act")
-    elif turn and x != ship:
-        el[x] = _arm()
+    v = max(0.0, min(1.0, float(v)))
+    z = 1.0 - 2.0 * v if op["arm"] == el["state"] else 2.0 * v - 1.0
+    bits, j = float(el.get("bits", FREE_BITS) if bits is None else bits), int(el.get("j", 0))
+    el["x"] = float(el.get("x", 0.0)) + math.log2(1.0 + z / 2.0)
+    turn = ("switch" if el["x"] > bits + math.log2((j + 1) * (j + 2) / 2.0 * (1.0 + el["I"]))
+            else "survive" if el["x"] < -bits else None)
+    if turn == "switch":
+        el["state"] = "rest" if el["state"] == "act" else "act"
+    if turn:
+        el["I"], el["x"] = el["I"] + 1.0, 0.0
     return {**op, "v": round(v, 3), "turn": turn}
 
 def save_ledger(path, data):
     with ledger(pathlib.Path(path).parent.parent) as cur:  # an older digest owns only its wake: elements
         cur.update({k: v for k, v in data.items() if k.startswith("wake:")})
 
-ledger_choose, ledger_settle, ledger_mean = choose, settle, mean  # for digests copied before the one-element engine
-
-def _duel(ledger, key, z, arm, bits=None):
-    return settle(ledger, key, (1.0 + z) / 2.0, arm=arm, base=(1.0 - z) / 2.0, bits=bits)
+ledger_choose, ledger_settle = choose, settle  # for digests copied before the one-element engine
 
 # ---------- guidance elements ----------
 
@@ -197,11 +166,10 @@ def _unit(L, uid):
     return u if u and u.get("granularity") != "evicted" else None
 
 def _make_unit(L, uid, text, scope="global", inertia=0.0, granularity="fine", archive_ref=None, owner_order=False, deviation_key=None, now=None):
-    ts, ship = time.time() if now is None else float(now), "act" if granularity == "fine" else "rest"
-    u = L[f"unit:{uid}"] = {"act": _arm(), "rest": _arm(), "ship": ship, "id": uid, "text": text.strip(), "scope": scope or "global",
+    ts = time.time() if now is None else float(now)
+    u = L[f"unit:{uid}"] = {"state": "act" if granularity == "fine" else "rest", "I": float(inertia), "x": 0.0, "id": uid, "text": text.strip(), "scope": scope or "global",
                             "granularity": granularity, "archive_ref": archive_ref, "owner_order": bool(owner_order),
                             "deviation_key": deviation_key, "surprisal": 0.0, "mnemonic_failures": 0, "created_at": ts, "updated_at": ts}
-    u[ship]["w"] = float(inertia)
     return u
 
 def _reverse(u):
@@ -210,14 +178,14 @@ def _reverse(u):
 
 def _set_text(agent_dir, u, text, granularity, ship, now=None):
     u["archive_ref"] = _archive_blob(agent_dir, u["text"])
-    switch(u, ship)
+    u["state"], u["x"] = ship, 0.0
     u.update(text=text.strip(), granularity=granularity, updated_at=time.time() if now is None else float(now))
     return u["archive_ref"]
 
 def _evict_unit(agent_dir, u, now=None):
     if u.get("granularity") != "coarse" or not u.get("archive_ref"):
         u["archive_ref"] = _archive_blob(agent_dir, u["text"])
-    switch(u, "rest")
+    u["state"], u["x"] = "rest", 0.0
     u.update(granularity="evicted", updated_at=time.time() if now is None else float(now))
     return u["archive_ref"]
 
@@ -259,11 +227,11 @@ def _restart_overlapping(L, landed):
             continue
         ekeys = _keys(e)
         if not lkeys or not ekeys or (lkeys & ekeys):
-            e.update(j=int(e.get("j", 0)) + 1, act=_arm())
+            e.update(j=int(e.get("j", 0)) + 1, x=0.0)
 
 def _accept(agent_dir, L, e, stats, ts):
     _apply_guidance_op(agent_dir, L, e["op"], e["target"], e["diff"], scope=e.get("scope", "global"), deviation_key=e.get("deviation_key"), now=ts)
-    switch(e, "act")
+    e["state"] = "act"
     e["status"] = "accepted"
     _restart_overlapping(L, e)
     stats["accepted"] += 1
@@ -285,7 +253,7 @@ def _ingest_proposals(anneal_dir, L, agent_dir, stats):
             dup["rationale"] = prop.get("rationale") or dup.get("rationale", "")
         else:
             eid = prop.get("id") or f"{int(ts)}-{_slug(target)}"
-            e = element(L, f"edit:{eid}", prior=(0.0, 0.0), ship="rest", bits=REGIME_BITS.get(regime, 8), j=0, bounded=locus != "harness",
+            e = element(L, f"edit:{eid}", I=0.0, state="rest", bits=REGIME_BITS.get(regime, 8), j=0, bounded=locus != "harness",
                         id=eid, ts=ts, registered_at=ts, locus=locus, op=op, target=target, diff=diff, rationale=prop.get("rationale", ""),
                         regime=regime, scope=prop.get("scope") or (target if target not in ("MEMORY.md", "new") else "global"),
                         deviation_key=prop.get("deviation_key"), status="testing" if locus == "guidance" else "pending_review",
@@ -307,7 +275,7 @@ def _handle_owner_order(agent_dir, L, ev, stats, emitted):
                    key=lambda x: x[1], default=(None, 0.0))
         if best[0] is not None and (best[1] >= 0.25 or _is_clash(best[0]["text"], text)):
             m = best[0]
-    boost = lambda k: m[m["ship"]].update(w=m[m["ship"]]["w"] + k)
+    boost = lambda k: m.update(I=m["I"] + k)
     def _close_pb(st):
         for e in _edits(L):
             if m and e.get("kind") == "owner_pushback" and e.get("unit_id") == m["id"]:
@@ -330,13 +298,13 @@ def _handle_owner_order(agent_dir, L, ev, stats, emitted):
     elif m and inertia(m) >= HIGH_INERTIA_BAR and _is_clash(m["text"], text, bool(target)):
         m.update(surprisal=float(m["surprisal"]) + OWNER_START_INERTIA, updated_at=ts)
         msg = f"Order clashes with high-inertia memory '{m['id']}' (I={inertia(m):.1f}): override, split scope, or keep?"
-        element(L, f"edit:pushback-{int(ts)}-{m['id']}", prior=(0.0, 0.0), id=f"pushback-{int(ts)}-{m['id']}", ts=ts, kind="owner_pushback", locus="guidance",
+        element(L, f"edit:pushback-{int(ts)}-{m['id']}", I=0.0, state="rest", id=f"pushback-{int(ts)}-{m['id']}", ts=ts, kind="owner_pushback", locus="guidance",
                 unit_id=m["id"], scope=scope, proposed_text=text, status="pending_pushback", message=msg)
         emitted.append({"ts": ts, "kind": "owner_pushback", "unit_id": m["id"], "message": msg})
         stats["pushbacks"] += 1
     elif m:
         _set_text(agent_dir, m, text, "fine", "act", now=ts)
-        m["act"], m["owner_order"] = _arm(w=OWNER_START_INERTIA), True
+        m.update(I=OWNER_START_INERTIA, owner_order=True)
     else:
         _make_unit(L, target or _slug(text), text, scope=scope, inertia=OWNER_START_INERTIA, owner_order=True, deviation_key=ev.get("deviation_key"), now=ts)
 
@@ -354,21 +322,21 @@ def _handle_observation(agent_dir, L, ev, stats):
             e.setdefault("seen_occasions", []).append(occ)
         old_len = len(_unit(L, e.get("target"))["text"]) if _unit(L, e.get("target")) else 0
         zp = _norm_z(z, (0 if e["op"] == "delete" else len(e.get("diff", ""))) - (old_len if e["op"] != "add" else 0))
-        turn = _duel(L, f"edit:{edit_id}", zp, "act")["turn"]
-        if turn == "up":
+        turn = settle(L, f"edit:{edit_id}", (1.0 + zp) / 2.0, arm="act")["turn"]
+        if turn == "switch":
             _accept(agent_dir, L, e, stats, ts)
-        elif turn == "down":
+        elif turn == "survive":
             e["status"] = "rejected"
             stats["rejected"] += 1
     elif u := _unit(L, ev.get("unit_id")):
         rev = _reverse(u)
         zp = _norm_z(z, len(u["text"]) - len(rev))
-        turn = _duel(L, f"unit:{u['id']}", zp, u["ship"], bits=REGIME_BITS.get(ev.get("regime") or "F", 8))["turn"]
+        turn = settle(L, f"unit:{u['id']}", (1.0 + zp) / 2.0, arm=u["state"], bits=REGIME_BITS.get(ev.get("regime") or "F", 8))["turn"]
         u.update(surprisal=float(u["surprisal"]) * 0.5 if z > 0 else float(u["surprisal"]) + max(0.0, -z), updated_at=ts)
-        if turn == "down" and rev:
+        if turn == "switch" and rev:
             _set_text(agent_dir, u, rev, "coarse", "rest", now=ts)
             stats["coarsened"] += 1
-        elif turn == "down":
+        elif turn == "switch":
             _evict_unit(agent_dir, u, now=ts)
 
 def _handle_deviation(agent_dir, L, ev, stats, emitted):
@@ -383,7 +351,7 @@ def _handle_deviation(agent_dir, L, ev, stats, emitted):
         if u["mnemonic_failures"] >= max(3, int(round(3.0 + pace_layer(u)))):
             blob = _evict_unit(agent_dir, u, now=ts)
             rat = f"Mnemonic failure: '{u['id']}' rendered through {u['mnemonic_failures']} recurrences of '{dev_key}'."
-            element(L, f"edit:promote-{int(ts)}-{u['id']}", prior=(0.0, 0.0), ship="rest", bounded=False, id=f"promote-{int(ts)}-{u['id']}", ts=ts,
+            element(L, f"edit:promote-{int(ts)}-{u['id']}", I=0.0, state="rest", bounded=False, id=f"promote-{int(ts)}-{u['id']}", ts=ts,
                     kind="harness_promotion", locus="harness", op="harness_patch", target=dev_key, source_unit_id=u["id"], archive_ref=blob,
                     regime="D", status="pending_review", rationale=rat)
             emitted.append({"ts": ts, "kind": "harness_promotion", "target": dev_key, "source_unit_id": u["id"], "archive_ref": blob})
@@ -399,9 +367,8 @@ def _handle_blob_lookup(agent_dir, L, ev, stats):
         if u.get("granularity") == "fine" or not u.get("reexpandable", True) or not p.is_file():
             continue
         # A lookup is an occasion the condensed (or absent) form lost to the fine form it replaced.
-        if settle(L, key, 1.0, arm="act", base=0.0, bits=REGIME_BITS["D"])["turn"] == "up" or ev.get("force_reexpand"):
-            switch(u, "act")
-            u.update(text=p.read_text().strip(), granularity="fine", updated_at=ts)
+        if settle(L, key, 0.0, arm=u["state"], bits=REGIME_BITS["D"])["turn"] == "switch" or ev.get("force_reexpand"):
+            u.update(state="act", x=0.0, text=p.read_text().strip(), granularity="fine", updated_at=ts)
             stats["reexpanded"] += 1
 
 def render_memory(agent_dir, L, memory_limit=10000, stats=None):
@@ -451,11 +418,11 @@ def _adopt_legacy(adir, L, stats):
                 _handle_blob_lookup(adir, L, {"hash": u["archive_ref"], "ts": u.get("updated_at")}, stats)
     for e in old.get("edits") or []:
         if isinstance(e, dict) and e.get("id"):
-            element(L, f"edit:{e['id']}", prior=(0.0, 0.0), **{k: v for k, v in e.items() if k not in ("act", "rest")})
+            element(L, f"edit:{e['id']}", I=0.0, state="rest", **{k: v for k, v in e.items() if k not in ("act", "rest", "ship", "inertia")})
 
 def _write_views(anneal_dir, L):
     """Read-only views of the ledger for readers of the older files."""
-    view = lambda el: {**{k: v for k, v in el.items() if k not in ("act", "rest", "open")}, "inertia": inertia(el)}
+    view = lambda el: {**{k: v for k, v in el.items() if k not in ("I", "x", "open")}, "inertia": inertia(el)}
     _write_json(anneal_dir / "units.json", {u["id"]: view(u) for k, u in L.items() if k.startswith("unit:")})
     _write_json(anneal_dir / "edits.json", {"edits": [view(e) for e in _edits(L)]})
 
@@ -492,7 +459,7 @@ def run_pass(agent_dir, memory_limit=10000):
                 elif kind == "blob_lookup":
                     _handle_blob_lookup(adir, L, ev, stats)
                 elif kind == "confirm" and u:
-                    u[u["ship"]]["w"] += float(ev.get("weight", 1.0))
+                    u["I"] += float(ev.get("weight", 1.0))
                     u["surprisal"] = 0.0
                 elif kind in ("surprisal", "residual") and u:
                     u["surprisal"] = float(u.get("surprisal", 0.0)) + float(ev.get("weight", 1.0))

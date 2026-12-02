@@ -7,7 +7,6 @@ surprisal exceeds the adaptive threshold.
 """
 import argparse
 import importlib.util
-import random
 import hashlib
 import json
 import pathlib
@@ -487,11 +486,9 @@ def compute_digest(
     state_path="subconscious/.surprisal_state.json",
     max_digest_chars=4000,
     now=None,
-    rng=None,
 ):
-    """Detect signatures in the primary's new slice, settle last check's occasions, draw wake vs rest per signal."""
+    """Detect signatures in the primary's new slice, settle last check's occasions, run each signal's current state."""
     now = time.time() if now is None else float(now)
-    rng = rng or random.Random()
     primary = pathlib.Path(primary_dir)
     state_file = pathlib.Path(state_path)
     state = {}
@@ -581,9 +578,8 @@ def compute_digest(
             key = f"wake:{name}"
             if (ledger.get(key) or {}).get("open"):
                 continue
-            prior = (0.0, law.OWNER_START_INERTIA) if name in REST_AUTHORED else (law.OWNER_START_INERTIA, 0.0)
-            if law.choose(ledger, key, prior=prior, bounded=name not in UNBOUNDED_SIGNALS, rng=rng, ctx=ctx) == "act":
-                woke.append((name, detail, (law.mean(ledger, key), law.mean(ledger, key, arm="rest"))))
+            if law.choose(ledger, key, state="rest" if name in REST_AUTHORED else "act", bounded=name not in UNBOUNDED_SIGNALS, ctx=ctx) == "act":
+                woke.append((name, detail, (ledger[key]["I"], ledger[key]["x"])))
     for key, res in settled:
         _log(state_file.parent, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
     save_state(state)
@@ -594,10 +590,10 @@ def compute_digest(
     out = [
         f"[surprisal digest] budget={budget} signals={', '.join(n for n, _, _ in woke)}",
         f"Transcript: {current_msg_lines} lines ({new_msg_off} bytes)",
-        "Signals (wake/rest = posterior value of waking vs doing nothing):",
+        "Signals (inertia = challenges waking has survived, heat = log2 evidence that doing nothing beats it):",
     ]
-    for name, detail, (pw, pr) in woke:
-        out.append(f"- {name} (wake={pw:.2f} rest={pr:.2f}): {detail}")
+    for name, detail, (i, x) in woke:
+        out.append(f"- {name} (inertia={i:.0f} heat={x:+.2f}): {detail}")
     if kept_msgs:
         out.append(f"Delta ({len(kept_msgs)} non-idle msgs, lines {kept_msgs[0][0]}-{kept_msgs[-1][0]}):")
         for ln, m in kept_msgs[-20:]:

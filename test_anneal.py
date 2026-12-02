@@ -93,9 +93,9 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
                                      "prompt_hash": "abc", "incumbent_hash": "abc"})
         anneal.run_pass(self.primary)
         e1_mid = _edits(self.primary)[0]
-        self.assertEqual(anneal.n(e1_mid["act"]), 0)
+        self.assertEqual(anneal.load_ledger(self.primary / "anneal" / "ledger.json")["edit:" + e1_mid["id"]]["x"], 0.0)
 
-        # Feed fresh decisive picks in Regime P (d=3 -> threshold 2^2 * 1 * 2 = 8)
+        # Fresh decisive picks in Regime P: each 0.9 pick adds log2(1.45) bits, four clear the 3-bit bar
         for i in range(6):
             _append_event(self.primary, {"kind": "observation", "edit_id": e1["id"], "Z": 0.9, "ts": t0 + 10 + i,
                                          "occasion_id": f"occ-{i}", "prompt_hash": f"p{i}", "incumbent_hash": f"inc{i}"})
@@ -107,9 +107,9 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
 
         edits_after = _edits(self.primary)
         self.assertEqual(edits_after[0]["status"], "accepted")
-        # Overlapping sibling edit must restart (j incremented, its candidate arm's evidence and heat reset)
+        # Overlapping sibling edit must restart (j incremented, its heat reset)
         self.assertEqual(edits_after[1]["j"], 1)
-        self.assertEqual(edits_after[1]["act"], anneal._arm())
+        self.assertEqual(anneal.load_ledger(self.primary / "anneal" / "ledger.json")["edit:" + edits_after[1]["id"]]["x"], 0.0)
 
         mem = (self.primary / "MEMORY.md").read_text()
         self.assertIn("Always run unit tests before deploying production services.", mem)
@@ -140,8 +140,8 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         edits = {e["id"]: e for e in _edits(self.primary)}
         self.assertEqual(edits["bad-edit"]["status"], "rejected")
         self.assertEqual(edits["null-edit"]["status"], "testing")
-        # The null edit's candidate arm stays below its own null expectation (K+ < 1): no evidence either way
-        self.assertLess(sum(edits["null-edit"]["act"]["up"]) / len(anneal.LAMBDAS), 1.0)
+        # The null edit gathers no evidence either way
+        self.assertLess(abs(anneal.load_ledger(self.primary / "anneal" / "ledger.json")["edit:null-edit"]["x"]), 1.0)
 
     def test_antifragile_physics_surprisal_attention_inertia_and_standing_challenger(self):
         t0 = time.time() - 10
@@ -154,8 +154,8 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         }))
         anneal.run_pass(self.primary)
 
-        # Survive challenges -> inertia & emergent pace layer rise
-        for i in range(7):
+        # Survive challenges -> inertia & emergent pace layer rise (five decisive wins carry x below -3 bits: one survival)
+        for i in range(35):
             _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": 0.8, "regime": "P", "ts": t0 + 1 + i})
         anneal.run_pass(self.primary)
         u1 = _units(self.primary)["u1"]
@@ -440,7 +440,7 @@ class UnifiedLedgerTests(unittest.TestCase):
         spec.loader.exec_module(sd)
         law, ledger = sd._load_law(), {}
         for sig in ("tool_loop", "outward_attachment"):
-            law.choose(ledger, "wake:" + sig, prior=(8.0, 0.0), bounded=False, ctx={"ts": 1.0})
+            law.choose(ledger, "wake:" + sig, bounded=False, ctx={"ts": 1.0})
         ev = [{"ts": 2.0, "kind": "nudge", "materiality": "loop_break"}]
         res = {sig: sd._settle(law, ledger, "wake:" + sig, ledger["wake:" + sig]["open"], set(), False, True, True, ev, 0, 1)
                for sig in ("tool_loop", "outward_attachment")}
@@ -450,54 +450,44 @@ class UnifiedLedgerTests(unittest.TestCase):
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
 
-    def _run(self, ledger, key, world, n, rng, prior=(8.0, 0.0)):
+    def _run(self, ledger, key, world, n, rng=None, I=8.0):
         acts = 0
         for _ in range(n):
-            arm = self.law.choose(ledger, key, prior=prior, rng=rng)
+            arm = self.law.choose(ledger, key, I=I)
             acts += arm == "act"
             self.law.settle(ledger, key, world(arm, rng))
         return acts
 
     def test_noop_wakes_teach_rest_and_failures_teach_waking_again(self):
-        import random
-        rng = random.Random(7)
         ledger = {}
         quiet = lambda arm, r: 0.0 if arm == "act" else 1.0  # waking never pays; doing nothing resolves
-        early = self._run(ledger, "wake:x", quiet, 20, rng)
-        late = self._run(ledger, "wake:x", quiet, 200, rng)
-        self.assertLess(late / 200.0, 0.15)
-        self.assertGreater(early, late / 10.0)
+        early = self._run(ledger, "wake:x", quiet, 20)
+        self.assertEqual(early, 8)  # an authored wake (I = 8) turns off after eight no-op wakes: 8 x 0.585 > 1 + log2(9) bits
+        late = self._run(ledger, "wake:x", quiet, 200)
+        self.assertEqual(late, 0)
         failing = lambda arm, r: (1.0 if arm == "act" else 0.0)  # the world changed: waking now pays
-        self._run(ledger, "wake:x", failing, 60, rng)
-        recovered = self._run(ledger, "wake:x", failing, 100, rng)
-        self.assertGreater(recovered / 100.0, 0.85)
+        missed = 200 - self._run(ledger, "wake:x", failing, 200)
+        self.assertLessEqual(missed, 15)  # 100+ quiet survivals cost only log2(1 + I) bits of misses to reheat
+        self.assertEqual(ledger["wake:x"]["state"], "act")
 
-    def test_null_element_does_not_harden_and_unbounded_never_rests(self):
+    def test_null_element_does_not_drift_and_unbounded_never_rests(self):
         import random
-        rng = random.Random(11)
-        ledger = {}
-        coin = lambda arm, r: float(r.random() < 0.5)
-        acts = self._run(ledger, "wake:null", coin, 400, rng, prior=(0.0, 0.0))
-        self.assertTrue(80 < acts < 320)
-        el = {"act": self.law._arm(0, 100), "rest": self.law._arm(100, 0)}
-        ledger["wake:fence"] = el
-        self.assertEqual(self.law.choose(ledger, "wake:fence", bounded=False, rng=rng), "act")
+        rng, ledger, switches = random.Random(11), {}, 0
+        for _ in range(400):
+            self.law.choose(ledger, "wake:null", I=0.0)
+            switches += self.law.settle(ledger, "wake:null", float(rng.random() < 0.5))["turn"] == "switch"
+        self.assertLessEqual(switches, 3)  # a coin-flip world is noise, not evidence: the element stays put
+        ledger["wake:fence"] = {"state": "rest", "I": 100.0, "x": 0.0}
+        self.assertEqual(self.law.choose(ledger, "wake:fence", bounded=False), "act")
 
-    def test_settle_without_open_occasion_is_noop_and_reheat_restarts_counts(self):
+    def test_settle_without_open_occasion_is_noop_and_a_switch_resets_heat(self):
         ledger = {}
         self.assertIsNone(self.law.settle(ledger, "wake:y", 1.0))
-        self.law.choose(ledger, "wake:y", prior=(0.0, 0.0))
-        res = self.law.settle(ledger, "wake:y", 1.0)
-        self.assertEqual(res["v"], 1.0)
-        arm = ledger["wake:y"][res["arm"]]
-        arm["up"] = [1e9] * len(arm["up"])
-        self.law.choose(ledger, "wake:y", prior=(0.0, 0.0), rng=type("R", (), {"betavariate": lambda self, a, b: a / (a + b)})())
-        out = self.law.settle(ledger, "wake:y", 1.0)
-        arm = ledger["wake:y"][out["arm"]]
-        self.assertEqual((arm["w"], arm["l"]), (1.0, 0.0))
-
-
-_MEAN = type("MeanDraw", (), {"betavariate": lambda self, a, b: a / (a + b)})()
+        self.law.choose(ledger, "wake:y", I=0.0)
+        self.assertIsNone(self.law.settle(ledger, "wake:y", 0.0)["turn"])  # 0.585 bits, under the 1-bit bar
+        self.law.choose(ledger, "wake:y", I=0.0)
+        self.assertEqual(self.law.settle(ledger, "wake:y", 0.0)["turn"], "switch")
+        self.assertEqual((ledger["wake:y"]["state"], ledger["wake:y"]["I"], ledger["wake:y"]["x"]), ("rest", 1.0, 0.0))
 
 
 class OneElementEngineTests(unittest.TestCase):
@@ -526,12 +516,11 @@ class OneElementEngineTests(unittest.TestCase):
                 f.write(json.dumps({"role": role, "content": content}) + "\n")
 
     def _digest(self, now):
-        return self.sd.compute_digest(primary_dir=str(self.primary), state_path=str(self.state), now=now, rng=_MEAN)
+        return self.sd.compute_digest(primary_dir=str(self.primary), state_path=str(self.state), now=now)
 
     def _escalate(self, name):
         with mock.patch.object(agent, "AGENT_DIR", str(self.sub)), \
-             mock.patch.dict(agent.CFG, {"primary_dir": str(self.primary)}), \
-             mock.patch("random.betavariate", _MEAN.betavariate):
+             mock.patch.dict(agent.CFG, {"primary_dir": str(self.primary)}):
             return self.escalate.run({"name": name, "message": "alert", "evidence": "LIFE.md:1"})
 
     # 1. One store, one Element
@@ -550,7 +539,7 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertEqual(kinds, {"unit", "edit", "wake", "escalate"})
         for key, el in ledger.items():
             if ":" in key:
-                self.assertEqual({k: sorted(el[k]) for k in ("act", "rest")}, {k: ["down", "l", "up", "w"] for k in ("act", "rest")}, key)
+                self.assertEqual(set(el) & {"state", "I", "x", "act", "rest", "w", "l", "up", "down"}, {"state", "I", "x"}, key)
         view = self.primary / "anneal" / "units.json"  # older readers get a view; the ledger stays the one store
         self.assertEqual(set(json.loads(view.read_text())), {k[5:] for k in ledger if k.startswith("unit:")})
         view.write_text("{}")
@@ -578,29 +567,25 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertEqual(anneal.ledger_settle(anneal.load_ledger(adir / "ledger.json"), "wake:x", 1.0)["arm"], "act")
         self.assertIn("- Cite sources.", (self.primary / "MEMORY.md").read_text())
 
-    def test_switching_cost_is_hysteresis_and_free_elements_draw(self):
+    def test_inertia_is_logarithmic_hysteresis_and_fences_never_rest_live(self):
         L = {}
-        unit = self.law.element(L, "unit:x", prior=(0.0, 0.0), ship="act")
-        unit["rest"]["w"] = 100.0  # the reverse looks far better, but a shipped arm is only left on evidence
-        free = self.law.element(L, "wake:x", prior=(0.0, 0.0))
-        free["rest"]["w"] = 100.0
-        self.assertEqual(self.law.choose(L, "unit:x", rng=_MEAN), "act")
-        self.assertEqual(self.law.choose(L, "wake:x", rng=_MEAN), "rest")
-        self.assertEqual(self.law.choose(L, "wake:x", bounded=False, rng=_MEAN), "act")  # a fence never draws its reverse
-        k = next(i for i in range(1, 20) if self.law._duel(L, "unit:x", -0.9, "act", bits=3)["turn"] == "down")
-        self.assertGreater(k, 2)
-        self.assertEqual(L["unit:x"]["ship"], "rest")
-        self.assertEqual(self.law.inertia(L["unit:x"]), 100.0 + k)  # the winner inherits the element's evidence
+        losses = lambda key: next(i for i in range(1, 40) if self.law.settle(L, key, 0.05, arm="act", bits=3)["turn"] == "switch")
+        self.law.element(L, "unit:soft", I=0.0)
+        self.law.element(L, "unit:hard", I=100.0)
+        self.assertEqual((losses("unit:soft"), losses("unit:hard")), (6, 19))  # 3 bits vs 3 + log2(101) bits
+        self.assertEqual((L["unit:hard"]["state"], self.law.inertia(L["unit:hard"])), ("rest", 101.0))
+        self.law.element(L, "wake:fence", I=100.0, state="rest")
+        self.assertEqual(self.law.choose(L, "wake:fence", bounded=False), "act")  # a fence never runs its reverse
 
     def test_null_candidates_stay_below_the_switching_bar(self):
         import random
         rng, L, accepted = random.Random(3), {}, 0
         for i in range(100):
             key = f"edit:null{i}"
-            self.law.element(L, key, prior=(0.0, 0.0), ship="rest", bits=3, j=0)
+            self.law.element(L, key, I=0.0, state="rest", bits=3, j=0)
             for _ in range(200):
-                if self.law._duel(L, key, max(-1.0, min(1.0, rng.gauss(0.0, 0.4))), "act")["turn"] == "up":
-                    accepted += 1
+                if turn := self.law.settle(L, key, (1.0 + max(-1.0, min(1.0, rng.gauss(0.0, 0.4)))) / 2.0, arm="act")["turn"]:
+                    accepted += turn == "switch"
                     break
         self.assertLessEqual(accepted, 100 / 2 ** 3)  # Ville: a candidate tested once hardens with probability <= 2^-bits
 
@@ -612,14 +597,16 @@ class OneElementEngineTests(unittest.TestCase):
             anneal.run_pass(self.primary)
             if (u := _units(self.primary)["u"])["granularity"] != "fine":
                 break
-        self.assertEqual((u["granularity"], u["ship"]), ("coarse", "rest"))
+        self.assertEqual((u["granularity"], u["state"], i), ("coarse", "rest", 11))  # 12 losses clear 3 + log2(9) bits
         before = anneal.inertia(u)
         self.assertGreater(before, anneal.OWNER_START_INERTIA)
-        for i in range(2):
+        for i in range(5):
             _append_event(self.primary, {"kind": "blob_lookup", "hash": u["archive_ref"], "ts": 30.0 + i})
+        self.assertEqual(anneal.run_pass(self.primary)["reexpanded"], 0)  # five lookups: 2.9 bits < log2(1 + 9)
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": u["archive_ref"], "ts": 36.0})
         self.assertEqual(anneal.run_pass(self.primary)["reexpanded"], 1)
         u = _units(self.primary)["u"]
-        self.assertEqual((u["granularity"], u["ship"], u["text"]), ("fine", "act", text))
+        self.assertEqual((u["granularity"], u["state"], u["text"]), ("fine", "act", text))
         self.assertGreater(anneal.inertia(u), before)
 
     # 2. Escalation is an escalate:<kind> element, not a cooldown
@@ -635,11 +622,11 @@ class OneElementEngineTests(unittest.TestCase):
         (self.primary / "triggers" / "escalate-deploy.json").unlink()  # delivered
         self._say(("user", "[telegram 5] got it, topping up now"))
         self.assertTrue(self._escalate("deploy").startswith("created"))
-        self.assertEqual((self._ledger()["escalate:deploy"]["act"]["w"], self._ledger()["escalate:deploy"]["act"]["l"]), (9.0, 0.0))
+        self.assertEqual((self._ledger()["escalate:deploy"]["I"], self._ledger()["escalate:deploy"]["x"]), (8.0, -1.0))
         (self.primary / "triggers" / "escalate-deploy.json").unlink()
         self._say(("user", "[telegram 6] stop pinging me about deploys"))
         self._escalate("deploy")
-        self.assertEqual(self._ledger()["escalate:deploy"]["act"]["l"], 1.0)
+        self.assertEqual(round(self._ledger()["escalate:deploy"]["x"], 3), -0.415)  # one answered, one corrected
         events = [json.loads(l) for l in (self.primary / "anneal" / "events.jsonl").read_text().splitlines()]
         self.assertIn("escalate_held", {e["kind"] for e in events})
 
@@ -653,7 +640,7 @@ class OneElementEngineTests(unittest.TestCase):
 
     def test_owner_correction_settles_the_rest_arm_and_acceptance_the_act_arm(self):
         with self.law.ledger(self.primary) as L:
-            self.law.element(L, "wake:outward_reply", prior=(0.0, 0.0))["act"]["l"] = 10.0  # rest is favoured
+            self.law.element(L, "wake:outward_reply", I=10.0, state="rest")  # staying silent is the current state
         self._say(("user", "[telegram 1] What is our price?"), ("assistant", "It is $99/month."))
         self.assertEqual(self._digest(1000.0), "")
         self.assertEqual(self._ledger()["wake:outward_reply"]["open"]["arm"], "rest")
@@ -662,8 +649,8 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertEqual(self._ledger()["wake:outward_reply"]["open"]["arm"], "rest")
         self._say(("user", "[telegram 2] That's wrong, it's $149"))
         self._digest(1120.0)
-        rest = self._ledger()["wake:outward_reply"]["rest"]
-        self.assertEqual((rest["w"], rest["l"]), (0.0, 1.0))  # staying silent let a wrong claim reach the owner
+        el = self._ledger()["wake:outward_reply"]
+        self.assertEqual((el["state"], el["I"], round(el["x"], 3)), ("rest", 10.0, 0.585))  # silence let a wrong claim reach the owner
 
         with self.law.ledger(self.primary) as L:
             del L["wake:outward_reply"]
@@ -673,12 +660,12 @@ class OneElementEngineTests(unittest.TestCase):
         self._say(("assistant", "Confirmed the $149 figure against the price sheet."))
         self._digest(1240.0)  # a new claim before the owner spoke: the old occasion carries no evidence
         el = self._ledger()["wake:outward_reply"]
-        self.assertEqual((el["act"]["w"], el["act"]["l"]), (8.0, 0.0))
+        self.assertEqual((el["I"], el["x"]), (8.0, 0.0))
         _append_event(self.primary, {"ts": 1250.0, "kind": "nudge", "materiality": "external_output"})
         self._say(("user", "[telegram 3] great, now book the meeting"))
         self._digest(1300.0)
         el = self._ledger()["wake:outward_reply"]
-        self.assertEqual((el["act"]["w"], el["act"]["l"]), (9.0, 0.0))
+        self.assertEqual((el["I"], el["x"]), (8.0, -1.0))
         self.assertNotIn("open", el)
 
 
