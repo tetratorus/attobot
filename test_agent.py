@@ -548,6 +548,22 @@ time.sleep(60)
             res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
             self.assertNotIn("tool_loop", res)
 
+        # Background tool completions ([bg ...]) between identical calls must NOT reset the loop streak
+        for i, ts in enumerate((1200.0, 1260.0, 1320.0), 1):
+            step_msgs = [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": f"b{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sleep 35 && echo poll\"}"}}]},
+                {"role": "tool", "tool_call_id": f"b{i}", "content": f"[backgrounded bg/abc{i}]"},
+                {"role": "user", "content": f"<system-message>[bg abc{i} done, tc:b{i}] poll</system-message>"},
+            ]
+            with (primary / "messages.jsonl").open("a") as f:
+                for m in step_msgs:
+                    f.write(json.dumps(m) + "\n")
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            if i < 3:
+                self.assertEqual(res, "")
+            else:
+                self.assertIn("tool_loop", res)
+
     def test_surprisal_digest_remembers_operator_reply_for_escalations(self):
         sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_esc")
         primary = self.root / "agent_esc"

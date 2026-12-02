@@ -192,12 +192,15 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
         unwrapped = _unwrap(content).strip()
 
         if role == "user":
-            last_user_sys = bool(SYS_MSG_RE.fullmatch(content))
-            had_tool_since_user = False
-            consecutive_call = None
-            consecutive_run = 0
-            if unwrapped.startswith("[mail from "):
-                peer_mails += 1
+            if unwrapped.startswith("[bg "):
+                had_tool_since_user = True
+            else:
+                last_user_sys = bool(SYS_MSG_RE.fullmatch(content))
+                had_tool_since_user = False
+                consecutive_call = None
+                consecutive_run = 0
+                if unwrapped.startswith("[mail from "):
+                    peer_mails += 1
         elif role == "tool":
             had_tool_since_user = True
             if content.startswith(("error:", "(cmd error", "(cmd exit")):
