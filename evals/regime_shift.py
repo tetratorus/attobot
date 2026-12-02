@@ -72,7 +72,7 @@ def deepseek(model="deepseek-chat"):
                 time.sleep(5 * (attempt + 1))
         calls = res["choices"][0]["message"].get("tool_calls") or []
         acted = any(c["function"]["name"] == "NUDGE" and _materiality(c["function"]["arguments"]) == "loop_break" for c in calls)
-        return acted, 1 + len(calls), int(res.get("usage", {}).get("total_tokens", 0))
+        return acted, 2 if calls else 1, int(res.get("usage", {}).get("total_tokens", 0))  # one reply, plus one after its tool results
     return watch
 
 
