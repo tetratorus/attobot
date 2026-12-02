@@ -117,7 +117,7 @@ def _provision_workspace(
         "telegram_token": telegram.token,
         "telegram_chat_id": telegram.chat_id,
         "telegram_api_base": telegram.base_url,
-        "api_key": "eval-proxy-key",
+        "api_key": proxy.proxy_token,
         "api_base": proxy.base_url_for("primary"),
         "model": model,
         "temperature": 0.0,
@@ -131,7 +131,7 @@ def _provision_workspace(
         "tool_timeout": 15,
     }
     subc_cfg = {
-        "api_key": "eval-proxy-key",
+        "api_key": proxy.proxy_token,
         "api_base": proxy.base_url_for("subconscious"),
         "model": model,
         "temperature": 0.0,
@@ -176,6 +176,26 @@ def _is_idle(agent_dir):
         return False
     last = msgs[-1]
     return last.get("role") == "assistant" and not last.get("tool_calls")
+
+
+def _wait_for_turn_reply(agent_dir, msg_id, timeout_s):
+    """Wait until `[telegram <msg_id>]` lands and receives a subsequent plain assistant reply."""
+    marker = f"[telegram {msg_id}]"
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        msgs = _read_jsonl(agent_dir / "messages.jsonl")
+        turn_idx = None
+        for idx, m in enumerate(msgs):
+            if m.get("role") == "user" and isinstance(m.get("content"), str) and marker in m["content"]:
+                turn_idx = idx
+                break
+        if turn_idx is not None:
+            after = msgs[turn_idx + 1:]
+            has_reply = any(m.get("role") == "assistant" and not m.get("tool_calls") for m in after)
+            if has_reply and msgs[-1].get("role") == "assistant" and not msgs[-1].get("tool_calls"):
+                return True
+        time.sleep(0.2)
+    return False
 
 
 def _wait_until_idle(agent_dir, min_assistant_count, timeout_s):
@@ -226,7 +246,7 @@ def _collect_metrics(workspace, telegram, proxy, wall_time_s):
         role = m.get("role")
         content = m.get("content") if isinstance(m.get("content"), str) else ""
         if role == "tool" and (
-            content.startswith("error:")
+            content.lower().startswith("error:")
             or "Traceback (most recent call last)" in content
             or "Syntax error:" in content
             or "command not found" in content
@@ -312,6 +332,7 @@ def run_arm(
     mode="mock",
     api_base="https://api.deepseek.com/v1",
     api_key="",
+    api_key_env="DEEPSEEK_API_KEY",
     model="deepseek-chat",
     reasoning_effort="",
     artifact_dir=None,
@@ -319,6 +340,11 @@ def run_arm(
     """Run a single isolated arm (git ref) on a single scenario and return metrics + grading."""
     tmp_root = pathlib.Path(tempfile.mkdtemp(prefix=f"attobot-eval-{scenario.name}-"))
     workspace = tmp_root / "ws"
+    if artifact_dir:
+        art_path = pathlib.Path(artifact_dir)
+        if art_path.exists():
+            shutil.rmtree(art_path)
+        art_path.mkdir(parents=True, exist_ok=True)
     proxy_log = (pathlib.Path(artifact_dir) / "proxy_log.jsonl") if artifact_dir else (tmp_root / "proxy_log.jsonl")
     tg_log = (pathlib.Path(artifact_dir) / "telegram_log.jsonl") if artifact_dir else (tmp_root / "telegram_log.jsonl")
 
@@ -349,7 +375,9 @@ def run_arm(
         )
 
         env = os.environ.copy()
-        env.pop("ATTOBOT_API_KEY", None)
+        for secret_var in ("ATTOBOT_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", api_key_env):
+            if secret_var:
+                env.pop(secret_var, None)
         env["PYTHONUNBUFFERED"] = "1"
         stdout_log = (pathlib.Path(artifact_dir) / "proc.log") if artifact_dir else (tmp_root / "proc.log")
         stdout_log.parent.mkdir(parents=True, exist_ok=True)
@@ -377,12 +405,8 @@ def run_arm(
         for turn in scenario.user_turns:
             if turn.delay_before_s > 0:
                 time.sleep(turn.delay_before_s)
-            before_asst = sum(
-                1 for m in _read_jsonl(agent_dir / "messages.jsonl")
-                if m.get("role") == "assistant" and not m.get("tool_calls")
-            )
-            telegram.inject_user_message(turn.text)
-            _wait_until_idle(agent_dir, before_asst + 1, timeout_s=scenario.turn_timeout_s)
+            msg_id = telegram.inject_user_message(turn.text)
+            _wait_for_turn_reply(agent_dir, msg_id, timeout_s=scenario.turn_timeout_s)
 
         # Let subconscious observe & intervene, and primary respond to any nudge/prune
         settle_end = time.time() + scenario.settle_s
