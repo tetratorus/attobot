@@ -320,6 +320,13 @@ def clip(s):
 
 def read_file(args):
     path = args["path"]
+    try:
+        resolved = pathlib.Path(path).resolve()
+        blob_roots = {pathlib.Path(BLOB_DIR).resolve(), (pathlib.Path(AGENT_DIR) / "blobs").resolve()}
+        if resolved.parent in blob_roots and resolved.is_file():
+            _log_anneal_event("blob_lookup", {"hash": resolved.name, "path": str(path)})
+    except Exception:
+        pass
     if pathlib.Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp"} and CFG["multimodal_support"]:
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
         b64 = base64.b64encode(open(path, "rb").read()).decode()
@@ -509,6 +516,7 @@ def bg_run(name, args, tool_call_id, tool_fn):
                 holder["result"] = clip(r)
         except Exception as e:
             holder["result"] = f"error: {e}"
+            _log_anneal_event("tool_error", {"error_type": name, "error": str(e)[:300]})
         finally:
             holder["done"] = True
 
@@ -832,6 +840,24 @@ def _maybe_compact_subconscious():
         return True
     return False
 
+def _maybe_run_anneal():
+    if _is_subconscious():
+        return None
+    anneal_dir = pathlib.Path(AGENT_DIR) / "anneal"
+    pdir = anneal_dir / "proposals"
+    if not ((pdir.is_dir() and any(pdir.glob("*.json"))) or (anneal_dir / "events.jsonl").exists() or (anneal_dir / "units.json").exists()):
+        return None
+    anneal_path = pathlib.Path(__file__).resolve().parent / "opt" / "anneal.py"
+    if not anneal_path.exists():
+        return None
+    try:
+        mod = sys.modules.get("_attobot_anneal") or _load_module("_attobot_anneal", anneal_path)
+        sys.modules["_attobot_anneal"] = mod
+        return mod.run_pass(AGENT_DIR, memory_limit=CFG["memory_limit"])
+    except Exception as e:
+        life(f"[anneal error] {e}")
+        return None
+
 def fatal(message):
     life(message)
     print(message, file=sys.stderr)
@@ -1004,6 +1030,7 @@ def main():
                     result = bg_run(canonical, tool_args, tc["id"], tool_fn)
                 except Exception as e:
                     result = f"error: {e}"
+                    _log_anneal_event("tool_error", {"error_type": name, "error": str(e)[:300]})
                 tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
             if _subconscious_round_cap_reached(messages, extra_rounds=1):
                 cap = int(CFG.get("subconscious_max_rounds", 5))
@@ -1038,6 +1065,7 @@ def main():
             owe_turn = True
         if not owe_turn:
             _maybe_compact_subconscious()
+            _maybe_run_anneal()
             after = load_messages()
             if after and (after[-1].get("role") != "assistant" or after[-1].get("tool_calls")):
                 owe_turn = True
