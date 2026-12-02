@@ -1031,6 +1031,13 @@ class RegimeShiftFalsificationTests(unittest.TestCase):
         res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], {"tool_loop"}, False, True, True, ev, 3, 1)
         self.assertGreater(res["v"], 0.5)  # a broken loop beats a reverse that stays stuck even when the watcher out-spent the primary
         self.assertGreater(ledger["wake:tool_loop"]["I"], 8.0)  # banked as a survived challenge
+        ledger["wake:memory_near_limit"] = {"state": "rest", "I": 8.0, "x": 0.0, "open": {"arm": "rest", "ts": 1.0}}
+        res = sd._settle(law, ledger, "wake:memory_near_limit", ledger["wake:memory_near_limit"]["open"], {"memory_near_limit"}, False, True, True, [], 0, 1)
+        self.assertEqual(res["v"], 0.0)  # a pressure signature is the cost itself: finished replies do not excuse it
+        loop = [{"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "BASH", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c", "content": "pending"}]
+        nudged = loop + [{"role": "user", "content": "[trigger subconscious-loop] [loop_break] stop"}, {"role": "assistant", "content": "Stopping."}] + loop
+        self.assertEqual(sd._finished([json.dumps(m) for m in nudged]), (True, True))  # its reply to the nudge finished a turn, though the filter drops it
 
     def test_escalate_held_while_ignored_and_reopened_when_the_owner_returns(self):
         t = OneElementEngineTests("test_every_adaptive_part_is_an_element_in_one_ledger")
