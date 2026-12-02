@@ -810,7 +810,13 @@ def fatal(message):
 
 
 def _wake_tool_rounds(messages):
-    i = next((i for i, m in reversed(list(enumerate(messages))) if m.get("role") == "user"), None)
+    i = next(
+        (
+            i for i, m in reversed(list(enumerate(messages)))
+            if m.get("role") == "user" and not _unwrap_sys_msg(m.get("content") or "").startswith("[bg ")
+        ),
+        None,
+    )
     tail = messages[i + 1:] if i is not None else messages
     return sum(1 for m in tail if m.get("role") == "assistant" and m.get("tool_calls"))
 

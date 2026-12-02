@@ -776,6 +776,10 @@ time.sleep(60)
         self.assertEqual(agent._wake_tool_rounds(msgs_4), 4)
         self.assertEqual(agent._wake_tool_rounds(msgs_5), 5)
 
+        # Background [bg ...] completion does NOT reset the wake round counter
+        msgs_with_bg = msgs_4 + [{"role": "user", "content": "<system-message>[bg t3] finished</system-message>"}]
+        self.assertEqual(agent._wake_tool_rounds(msgs_with_bg), 4)
+
         # Primary is never capped
         with mock.patch.object(agent, "AGENT_DIR", str(primary)):
             self.assertFalse(agent._subconscious_round_cap_reached(msgs_5))
