@@ -1013,6 +1013,8 @@ def main():
                 try:
                     canonical, tool_fn, tool_args = _resolve_tool(name, json.loads(tc["function"]["arguments"]))
                     result = bg_run(canonical, tool_args, tc["id"], tool_fn)
+                    if isinstance(result, str) and result.startswith("error:"):
+                        _log_anneal_event("tool_error", {"error_type": canonical, "error": result[:300]})
                 except Exception as e:
                     result = f"error: {e}"
                     _log_anneal_event("tool_error", {"error_type": name, "error": str(e)[:300]})

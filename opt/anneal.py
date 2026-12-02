@@ -270,12 +270,14 @@ def _handle_observation(agent_dir, units, edits, ev, stats):
                 _evict_unit(agent_dir, u, now=ts)
 
 def _handle_deviation(agent_dir, units, edits, ev, stats, emitted):
-    dev_key = ev.get("deviation_key") or ev.get("error_type") or ev.get("target") or ev.get("name")
+    dev_key = ev.get("deviation_key") or ev.get("error_type") or ev.get("trigger") or ev.get("target") or ev.get("name")
     if not dev_key or ev.get("in_footprint") is False:
         return
     ts = float(ev.get("ts") or time.time())
     for u in list(units.values()):
         if u.get("granularity") == "evicted" or (u.get("deviation_key") != dev_key and u.get("id") != dev_key):
+            continue
+        if ts <= float(u.get("created_at", 0.0)):
             continue
         u["mnemonic_failures"], u["surprisal"] = int(u.get("mnemonic_failures", 0)) + 1, float(u.get("surprisal", 0.0)) + 1.0
         if ch := u.get("standing_challenger"):
