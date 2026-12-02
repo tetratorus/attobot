@@ -270,6 +270,15 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual((stats["pushbacks"], u["text"], anneal.inertia(u)), (0, "Never sign off with a name.", 2 * anneal.OWNER_START_INERTIA))
         self.assertEqual(next(e for e in _edits(self.primary) if e.get("kind") == "owner_pushback")["status"], "resolved_override")
 
+    def test_an_owner_rule_from_an_older_ledger_still_pushes_back(self):
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "ledger.json").write_text(json.dumps({"unit:tone": {"state": "act", "I": 8.0, "x": 0.0, "id": "tone", "text": "Always sign off with a short name.",
+                                                                    "scope": "global", "granularity": "fine", "owner_order": True, "created_at": 0.0}}))
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Never sign off with a name.", "ts": 1.0})
+        self.assertEqual(anneal.run_pass(self.primary)["pushbacks"], 1)
+        self.assertEqual(_units(self.primary)["tone"]["text"], "Always sign off with a short name.")
+
     def test_owner_keep_withdraws_the_clash_and_a_confirm_event_banks_through_the_law(self):
         _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "text": "Always attach a PDF.", "ts": 1.0})
         _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "text": "Never attach a PDF.", "ts": 2.0})

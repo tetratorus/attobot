@@ -81,11 +81,13 @@ def _write_json(path, data):
 
 def load_ledger(path):
     data = _read_json(pathlib.Path(path), {})
-    for el in data.values():  # an older two-armed element keeps its current arm's wins as inertia
+    for key, el in data.items():  # an older two-armed element keeps its current arm's wins as inertia
         if isinstance(el, dict) and "state" not in el and isinstance(el.get("act"), dict):
             s = el.pop("ship", None) or "act"
             arms = {a: el.pop(a, None) or {} for a in ("act", "rest")}
             el.update(state=s, I=float(arms[s].get("w", 0.0)), x=0.0)
+        if key.startswith("unit:") and isinstance(el, dict) and "bits" not in el:  # a unit from before flips were priced
+            el["bits"] = float(REGIME_BITS["F"] if el.get("owner_order") else FREE_BITS)
     return data
 
 @contextlib.contextmanager
