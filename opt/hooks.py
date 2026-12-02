@@ -210,13 +210,15 @@ def startup_state():
         return ""
     path = pathlib.Path(f"{a.AGENT_DIR}/messages.jsonl")
     with a._message_file(str(path)) as f:
-        lines = f.read().splitlines()
+        content = f.read()
+        lines = content.splitlines()
         if lines and is_burst(a._msg(lines[-1])) and a._unwrap_sys_msg(a._msg(lines[-1])["content"]).startswith("[start]"):
             lines.pop()
-            a._rewrite_messages(f, "".join(l + "\n" for l in lines))
+            content = "".join(l + "\n" for l in lines)
+            a._rewrite_messages(f, content)
     msgs = [a._msg(l) for l in lines if l]
     if not msgs or (msgs[-1].get("role") == "assistant" and not msgs[-1].get("tool_calls")):
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        return hashlib.sha256(content.encode("utf-8")).hexdigest()
     return ""
 
 
