@@ -13,7 +13,7 @@ REGIME_A = {"D": 8.0, "P": 16.0, "F": 1024.0, "E": 1024.0}
 OWNER_START_INERTIA, HIGH_INERTIA_BAR = 8.0, 4.0
 KAPPA_PER_100_TOK, KAPPA_CAP, REEXPAND_LOOKUPS = 0.02, 0.05, 2
 
-_STOP = frozenset({"the", "and", "for", "that", "this", "with", "from", "into", "when", "only", "are", "not", "use"})
+_STOP = frozenset({"the", "and", "for", "that", "this", "with", "from", "into", "when", "only", "are", "use"})
 _NEG = frozenset({"never", "don't", "dont", "avoid", "stop", "forbid", "disable", "no", "prohibit"})
 _POS = frozenset({"always", "must", "prefer", "enable", "require", "keep"})
 _SELF_KINDS = frozenset({"harness_promotion", "owner_pushback", "anneal_pass"})
@@ -46,7 +46,12 @@ def _jaccard(a, b):
     sb = {w for w in re.findall(r"[a-z0-9_']+", (b or "").lower()) if len(w) >= 3 and w not in _STOP}
     return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
 
+def _norm_text(s):
+    return " ".join((s or "").lower().split()).rstrip(".!?")
+
 def _is_clash(a, b, same_target=False):
+    if _norm_text(a) == _norm_text(b):
+        return False
     pol = lambda s: -1 if ("do not" in (s or "").lower() or set(re.findall(r"[a-z0-9_']+", (s or "").lower())) & _NEG) else (1 if set(re.findall(r"[a-z0-9_']+", (s or "").lower())) & _POS else 0)
     pa, pb = pol(a), pol(b)
     return bool((pa and pb and pa != pb and (same_target or _jaccard(a, b) >= 0.2)) or (same_target and _jaccard(a, b) < 0.7))
@@ -162,7 +167,8 @@ def _ingest_proposals(anneal_dir, edits_state, units, agent_dir, stats):
         locus, op, target, diff = prop.get("locus", ""), prop.get("op", ""), prop.get("target", ""), prop.get("diff", "")
         regime, ts = prop.get("regime", "F"), float(prop.get("ts") or time.time())
         dup = next((e for e in edits if e.get("status") in ("testing", "pending_review") and e.get("locus") == locus
-                    and e.get("op") == op and e.get("target") == target and (e.get("diff") == diff or _jaccard(e.get("diff", ""), diff) >= 0.75)), None)
+                    and e.get("op") == op and e.get("target") == target and not _is_clash(e.get("diff", ""), diff)
+                    and (_norm_text(e.get("diff", "")) == _norm_text(diff) or _jaccard(e.get("diff", ""), diff) >= 0.75)), None)
         if dup is not None:
             dup["support_count"] = int(dup.get("support_count", 1)) + 1
             dup["rationale"] = prop.get("rationale") or dup.get("rationale", "")
@@ -213,7 +219,7 @@ def _handle_owner_order(agent_dir, units, edits, ev, stats, emitted):
         uid = f"{m['id']}__{_slug(scope)}"
         units[uid] = _make_unit(uid, text, scope=scope, inertia=OWNER_START_INERTIA, owner_order=True, deviation_key=ev.get("deviation_key"), now=ts)
         _close_pb("resolved_split")
-    elif m and not _is_clash(m["text"], text, bool(target)) and (_jaccard(m["text"], text) >= 0.6 or (target and _jaccard(m["text"], text) >= 0.4)):
+    elif m and not _is_clash(m["text"], text, bool(target)) and (_norm_text(m["text"]) == _norm_text(text) or _jaccard(m["text"], text) >= 0.6 or (target and _jaccard(m["text"], text) >= 0.4)):
         m.update(inertia=float(m["inertia"]) + OWNER_START_INERTIA, updated_at=ts)
     elif m and float(m["inertia"]) >= HIGH_INERTIA_BAR and _is_clash(m["text"], text, bool(target)):
         m.update(surprisal=float(m["surprisal"]) + OWNER_START_INERTIA, updated_at=ts)

@@ -351,6 +351,61 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         parsed = json.loads(out)
         self.assertIn("render_hash", parsed)
 
+    def test_review_edge_cases_short_orders_opposite_proposals_merge_and_historical_deviations(self):
+        t0 = time.time() - 20
+        # Identical short order ("No AI.") must confirm, never trigger pushback
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "No AI.", "ts": t0})
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "No AI.", "ts": t0 + 1})
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual(stats["pushbacks"], 0)
+        self.assertEqual(json.loads((self.primary / "anneal" / "units.json").read_text())["tone"]["inertia"], anneal.OWNER_START_INERTIA * 2)
+
+        # Opposite proposals ("Always run tests" vs "Do not run tests") must NOT merge as duplicates
+        pdir = self.primary / "anneal" / "proposals"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "1-pos.json").write_text(json.dumps({
+            "id": "pos", "ts": t0 + 2, "locus": "guidance", "op": "add", "target": "ci",
+            "diff": "Always run integration tests before merge.", "rationale": "r1", "regime": "P",
+        }))
+        (pdir / "2-neg.json").write_text(json.dumps({
+            "id": "neg", "ts": t0 + 3, "locus": "guidance", "op": "add", "target": "ci",
+            "diff": "Do not run integration tests before merge.", "rationale": "r2", "regime": "P",
+        }))
+        anneal.run_pass(self.primary)
+        edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        self.assertEqual(len([e for e in edits if e["target"] == "ci"]), 2)
+
+        # Pre-creation deviations must NOT evict a newly created rule; post-creation trigger_cmd_error must match
+        (pdir / "3-trig.json").write_text(json.dumps({
+            "id": "trig-rule", "ts": t0 + 10, "locus": "guidance", "op": "add", "target": "sync-job",
+            "diff": "Ensure sync-job script has executable permissions.", "deviation_key": "sync-job",
+            "rationale": "r", "regime": "D", "verified": True,
+        }))
+        for i in range(4):
+            _append_event(self.primary, {"kind": "trigger_cmd_error", "trigger": "sync-job", "ts": t0 + 5 + i})
+        stats_old = anneal.run_pass(self.primary)
+        self.assertEqual(stats_old["promotions"], 0)
+        for i in range(3):
+            _append_event(self.primary, {"kind": "trigger_cmd_error", "trigger": "sync-job", "ts": t0 + 11 + i})
+        stats_new = anneal.run_pass(self.primary)
+        self.assertEqual(stats_new["promotions"], 1)
+
+        # Merge archive reads must NOT overwrite the merged rule, and merge must restart sibling trial on source id
+        (pdir / "4-a.json").write_text(json.dumps({"id": "a", "ts": t0 + 15, "locus": "guidance", "op": "add", "target": "uA", "diff": "Rule A detail.", "rationale": "r", "regime": "D", "verified": True}))
+        (pdir / "5-b.json").write_text(json.dumps({"id": "b", "ts": t0 + 15, "locus": "guidance", "op": "add", "target": "uB", "diff": "Rule B detail.", "rationale": "r", "regime": "D", "verified": True}))
+        (pdir / "6-trial.json").write_text(json.dumps({"id": "trial-uB", "ts": t0 + 16, "locus": "guidance", "op": "refine", "target": "uB", "diff": "Rule B v2.", "rationale": "r", "regime": "P"}))
+        anneal.run_pass(self.primary)
+        (pdir / "7-merge.json").write_text(json.dumps({"id": "mAB", "ts": t0 + 17, "locus": "guidance", "op": "merge", "target": "uA,uB", "diff": "Merged AB rule.", "rationale": "r", "regime": "D", "verified": True}))
+        anneal.run_pass(self.primary)
+        trial = next(e for e in json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"] if e["id"] == "trial-uB")
+        self.assertEqual(trial["j"], 1)
+        mblob = json.loads((self.primary / "anneal" / "units.json").read_text())["uA"]["archive_ref"]
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": mblob, "ts": t0 + 18})
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": mblob, "ts": t0 + 19})
+        stats_ml = anneal.run_pass(self.primary)
+        self.assertEqual(stats_ml["reexpanded"], 0)
+        self.assertEqual(json.loads((self.primary / "anneal" / "units.json").read_text())["uA"]["text"], "Merged AB rule.")
+
 
 if __name__ == "__main__":
     unittest.main()
