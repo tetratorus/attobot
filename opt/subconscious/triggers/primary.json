@@ -1,1 +1,1 @@
-{"watch": "agent/messages.jsonl", "repeat_s": 450, "cmd": "L=subconscious/.primary_snap; [ -f \"$L\" ] || { cp agent/messages.jsonl \"$L\"; exit 0; }; diff \"$L\" agent/messages.jsonl | grep '^>' | sed 's/^> //' | awk '{a[NR]=$0} END{ if(NR>10) for(i=1;i<=NR;i++) print a[i] }'; cp agent/messages.jsonl \"$L\""}
+{"repeat_s": 60, "cmd": "python3 $([ -f subconscious/surprisal_digest.py ] && echo subconscious/surprisal_digest.py || echo opt/subconscious/surprisal_digest.py)"}

@@ -25,7 +25,7 @@ That's `agent.py`. Channels, tools, and the backgrounding wrapper all live inlin
 Three daemon threads append to `messages.jsonl`:
 
 - **telegram** — `start_chat()` long-polls `getUpdates`. Inbound text → `{role:user, content:"[telegram <id>] …"}`. Only the `chat_id`/`thread_id` locked in `config.json` is accepted. Optional: no `telegram_token` in config → no chat channel; the agent wakes on triggers/mail only.
-- **triggers** — `start_triggers()` scans `agent/triggers/*.json` every 30s; due ones append `{role:user, content:"<system-message>[trigger <name>] …</system-message>"}`. Three kinds: a **cron** — `{"next": <ts>, "repeat_s": <s?>, "message": "…"}` — fires on the clock (repeating ones reschedule, one-shots delete); a **watch** — `{"watch": "<path>", "repeat_s": <cooldown?>, "message": "…"}` — fires when the file's content changes; a **cmd** — `{"cmd": "<shell>", "repeat_s": <s?>}` — runs the command (60s timeout) and fires with its stdout (clipped), no output = no fire. Combined with `watch`, the cmd runs when the file changes but receives no stdin; commands that need context should read files themselves. Fires are queued and injected one at a time, only when the stream is idle (last line is a plain assistant reply, no tool_calls in flight); if the previous trigger got only an idle text reply, that pair is collapsed before the next one lands, so unactioned triggers don't pile up. Triggers named `subconscious-*` are additionally surfaced to the operator's Telegram.
+- **triggers** — `start_triggers()` scans `agent/triggers/*.json` every 30s; due ones append `{role:user, content:"<system-message>[trigger <name>] …</system-message>"}`. Three kinds: a **cron** — `{"next": <ts>, "repeat_s": <s?>, "message": "…"}` — fires on the clock (repeating ones reschedule, one-shots delete); a **watch** — `{"watch": "<path>", "repeat_s": <cooldown?>, "message": "…"}` — fires when the file's content changes; a **cmd** — `{"cmd": "<shell>", "repeat_s": <s?>}` — runs the command (60s timeout) and fires with its stdout (clipped), no output = no fire (non-zero exit codes surface as errors and log to `anneal/events.jsonl`). Combined with `watch`, the cmd runs when the file changes but receives no stdin; commands that need context should read files themselves. Fires are queued and injected one at a time, only when the stream is idle (last line is a plain assistant reply, no tool_calls in flight); if the previous trigger got only an idle text reply, that pair is collapsed before the next one lands, so unactioned triggers don't pile up. Only explicit `escalate-*` triggers mirror to the operator's Telegram; `subconscious-*` nudges stay private to the primary.
 - **mail** — `start_inbox()` polls `agent/mail_inbox/`. New files append `{role:user, content:"[mail from <unix-user>] <name>\n<preview>"}` and notify the operator via chat.
 
 Fired triggers are persisted in `agent/trigger-queue/` before one-shot schedules
@@ -130,7 +130,7 @@ Each entry copies `opt/<path>.py` → `agent/<path>.py` at first boot. From then
 
 **Tools** in `agent/tools/` auto-register at startup. Built-in:
 - `ocr_image` — RapidOCR + spatial ASCII layout, for text-only LLMs. Auto-included when `multimodal_support=false`. Requires `rapidocr-onnxruntime` + `opencv-python`.
-- `nudge` (`NUDGE`) / `stash_messages` (`PRUNE`) — the subconscious's correction tools (see Subconscious); they act on the *sibling* `agent/` dir, so they only make sense in a subconscious's `opt` list.
+- `nudge` (`NUDGE`) / `stash_messages` (`PRUNE`) / `escalate` (`ESCALATE`) / `propose` (`PROPOSE`) — the subconscious's bounded action tools (see Subconscious); they act on the *sibling* `agent/` dir, so they only make sense in a subconscious's `opt` list.
 
 **Providers** swap the `llm` function. Set `provider: "anthropic"` (auto-includes `providers/anthropic`) to use it. Built-in:
 - `anthropic` — native `/v1/messages` translation. Reads `api_key` and `model` from `config.json` like the default provider.
@@ -140,7 +140,7 @@ Each entry copies `opt/<path>.py` → `agent/<path>.py` at first boot. From then
 A second attobot that reviews the first. Same harness, different soul (`opt/subconscious/` — an agent-dir skeleton: soul + a pre-seeded watch job), no chat. It runs in the same unix user as the primary — it needs direct read/write into `agent/` — unlike peer agents, which get a user each.
 
 The sibling directory needs its own `config.json` with the provider settings and
-`"opt": ["tools/nudge", "tools/stash_messages"]`. These entries install the tools
+`"opt": ["tools/nudge", "tools/stash_messages", "tools/escalate", "tools/propose"]`. These entries install the tools
 required by its soul. The supplied triggers assume `agent/` and `subconscious/`
 under the working directory; custom layouts need corresponding trigger paths and
 `primary_dir` in the subconscious config. Attosys provisions the standard layout.
@@ -151,14 +151,16 @@ Run both configured directories with:
 python agent.py agent subconscious
 ```
 
-A pre-seeded `selfwipe.json` trigger stashes the subconscious's own `messages.jsonl` to a single pointer every ~30min (only when it has grown past 20 lines) — the self-wipe its SOUL describes.
+The harness silently compacts the subconscious's own `messages.jsonl` once active work exceeds its line/char budget (`subconscious_compact_lines` / `subconscious_compact_chars`), without waking the model on idle.
 
-It wakes via its pre-seeded `primary.json` trigger — a watch+cmd on `agent/messages.jsonl` with a 450s cooldown whose cmd diffs the stream against a snapshot (`subconscious/.primary_snap`) and fires with the new lines as the trigger message, but only when more than 10 lines are new (no heartbeat: the harness skips heartbeat creation for dirs named `subconscious`). It corrects the primary via two opt tools (`opt/tools/nudge.py`, `opt/tools/stash_messages.py` — copy them into `subconscious/tools/`, where they register as `NUDGE` and `PRUNE`):
+It wakes via its pre-seeded `primary.json` trigger — a periodic `cmd` trigger invoking `opt/subconscious/surprisal_digest.py` across `agent/messages.jsonl`, `agent/LIFE.md`, `agent/MEMORY.md`, and `agent/anneal/events.jsonl`, which strips self-echo (`subconscious-*`), stash markers, and idle heartbeat turns, scores cheap Regime D surprisal signals, stays silent (exit 0, no output) when quiet, and emits a compact structured digest when surprisal crosses the adaptive threshold (no heartbeat: the harness skips heartbeat creation for dirs named `subconscious`). It acts on the primary through four bounded tools:
 
-- `NUDGE` — writes a one-shot trigger `agent/triggers/subconscious-<name>.json`; the primary's trigger thread fires it as a `[trigger subconscious-<name>] <message>` injection on its next tick and, because of the `subconscious-` prefix, also surfaces it to the operator's Telegram.
-- `PRUNE` — writes a one-shot trigger carrying a `STASH_MESSAGE: <start> <end>` directive; the primary's loop intercepts it and collapses that line range of `messages.jsonl` into a stashed summary pointer. Use on context rot or to refocus the primary.
+- `PRUNE(start, end, reason)` — writes a one-shot trigger carrying a `STASH_MESSAGE: <start> <end>` directive; the primary's loop intercepts it and collapses that line range of `messages.jsonl` into a sanitized stashed summary pointer.
+- `NUDGE(name, message, evidence, materiality)` — writes a private one-shot trigger `agent/triggers/subconscious-<name>.json` (never mirrored to operator Telegram); requires verified `evidence` and a `materiality` tag (`external_output | security | money_runway | irreversible | loop_break`).
+- `ESCALATE(name, message, evidence)` — rare, cooldown-gated alert writing `agent/triggers/escalate-<name>.json`, which mirrors to the operator's Telegram.
+- `PROPOSE(locus, op, target, diff, rationale, regime)` — drops a structured Guidance or Harness annealing proposal into `agent/anneal/proposals/<id>.json` without mutating the primary's memory or harness directly.
 
-Both act through the trigger-file bus — the subconscious never writes the primary's `messages.jsonl` directly, so the stream can't be corrupted.
+All four act through the filesystem bus — the subconscious never writes the primary's `messages.jsonl` or `MEMORY.md` directly.
 
 ## Run
 

@@ -178,5 +178,736 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(sub.exists())
 
 
+class BehaviouralAnnealingPhase1Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name).resolve()
+
+    def _load_mod(self, rel_path, name):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_tool_resolution_case_insensitive_and_bash_command_alias(self):
+        import agent
+        name, fn, args = agent._resolve_tool("Bash", {"command": "echo hi"})
+        self.assertEqual(name, "BASH")
+        self.assertIs(fn, agent.TOOL_FNS["BASH"])
+        self.assertEqual(args["cmd"], "echo hi")
+
+        name2, fn2, args2 = agent._resolve_tool("read_file", {"path": "x"})
+        self.assertEqual(name2, "READ_FILE")
+        self.assertIs(fn2, agent.TOOL_FNS["READ_FILE"])
+        self.assertEqual(args2, {"path": "x"})
+
+        with self.assertRaises(KeyError):
+            agent._resolve_tool("nonexistent_tool", {})
+
+    def test_bash_uses_bin_bash(self):
+        import agent
+        proc = agent.bash({"cmd": "[[ a == a ]] && echo $BASH_VERSION"})
+        out, _ = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(out.strip())
+
+    def test_402_backs_off_and_logs_once_instead_of_fatal_exit(self):
+        import agent
+        from unittest import mock
+
+        resp_402 = mock.Mock(status_code=402)
+        resp_402.json.return_value = {"error": "insufficient_balance"}
+        with self.assertRaises(RuntimeError) as ctx:
+            agent.llm_response(resp_402)
+        self.assertNotIsInstance(ctx.exception, agent.FatalLLMError)
+
+        resp_401 = mock.Mock(status_code=401)
+        resp_401.json.return_value = {"error": "bad_key"}
+        with self.assertRaises(agent.FatalLLMError):
+            agent.llm_response(resp_401)
+
+        calls = {"n": 0}
+        def flaky(_messages, _tools):
+            calls["n"] += 1
+            if calls["n"] < 4:
+                raise RuntimeError("llm error 402: insufficient_balance")
+            return {"role": "assistant", "content": "recovered"}
+
+        sleeps = []
+        logged = []
+        with mock.patch.object(agent, "llm", flaky), \
+             mock.patch.object(agent.time, "sleep", side_effect=sleeps.append), \
+             mock.patch.object(agent, "life", side_effect=logged.append):
+            out = agent.llm_w_retry([{"role": "user", "content": "hi"}])
+        self.assertEqual(out["content"], "recovered")
+        self.assertEqual(sleeps, [1, 2, 4])
+        self.assertEqual(len(logged), 1)
+        self.assertIn("402", logged[0])
+
+    def test_cmd_trigger_error_surfaces_stderr_and_logs_event(self):
+        agent_dir = self.root / "agent"
+        (agent_dir / "triggers").mkdir(parents=True)
+        (agent_dir / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "idle"}) + "\n")
+        (agent_dir / "triggers" / "broken.json").write_text(json.dumps({
+            "next": 0,
+            "cmd": "echo 'boom stderr' >&2; exit 2",
+        }))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import agent,time; agent.CFG['trigger_tick']=.02; agent.start_triggers(); time.sleep(60)", str(agent_dir)],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(lambda: not (agent_dir / "triggers" / "broken.json").exists())
+            wait_for(lambda: "cmd exit 2" in (agent_dir / "messages.jsonl").read_text())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        self.assertIn("boom stderr", (agent_dir / "messages.jsonl").read_text())
+        events = [json.loads(l) for l in (agent_dir / "anneal" / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["kind"] == "trigger_cmd_error" and e["trigger"] == "broken" and e["returncode"] == 2 for e in events))
+
+    def test_telegram_mirror_only_escalate_not_subconscious(self):
+        agent_dir = self.root / "agent"
+        (agent_dir / "triggers").mkdir(parents=True)
+        (agent_dir / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "idle"}) + "\n")
+        (agent_dir / "triggers" / "subconscious-hint.json").write_text(json.dumps({"next": 0, "message": "private hint"}))
+        (agent_dir / "triggers" / "escalate-urgent.json").write_text(json.dumps({"next": 0, "message": "operator alert"}))
+        sent_log = self.root / "sent.jsonl"
+        code = f"""
+import agent, json, pathlib, time
+agent.CFG['trigger_tick'] = 0.02
+def fake_send(text):
+    with open({str(sent_log)!r}, 'a') as f:
+        f.write(json.dumps(text) + '\\n')
+    return 'sent'
+agent.send_text = fake_send
+agent.start_triggers()
+time.sleep(60)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, str(agent_dir)],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(lambda: not (agent_dir / "triggers" / "subconscious-hint.json").exists()
+                     and not (agent_dir / "triggers" / "escalate-urgent.json").exists())
+            wait_for(lambda: sent_log.exists() and len(sent_log.read_text().splitlines()) >= 1)
+            time.sleep(0.1)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        sent = [json.loads(l) for l in sent_log.read_text().splitlines()]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("[trigger escalate-urgent] operator alert", sent[0])
+
+    def test_collapse_consecutive_start_retry_bursts_and_sanitize_summary(self):
+        import agent
+        from unittest import mock
+
+        msgs = [
+            {"role": "user", "content": "<system-message>[start] provider=openai_compat</system-message>"},
+            {"role": "user", "content": "<system-message>[llm retry in 2s] timeout</system-message>"},
+            {"role": "user", "content": "<system-message>[start] provider=anthropic</system-message>"},
+            {"role": "assistant", "content": "ready"},
+            {"role": "user", "content": "<system-message>[start] solo</system-message>"},
+        ]
+        collapsed = agent._collapse_bursts(msgs)
+        self.assertEqual(len(collapsed), 3)
+        self.assertIn("provider=anthropic (2 earlier collapsed)", collapsed[0]["content"])
+        self.assertEqual(collapsed[1], {"role": "assistant", "content": "ready"})
+        self.assertEqual(collapsed[2]["content"], "<system-message>[start] solo</system-message>")
+        self.assertEqual(agent._collapse_bursts(collapsed), collapsed)
+
+        with mock.patch.object(agent, "life"):
+            dirty = "Summary text.<tool_call>{\"name\":\"BASH\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>\n<｜DSML｜function_calls><invoke name=\"BASH\"/></｜DSML｜function_calls>"
+            self.assertEqual(agent._sanitize_summary(dirty), "Summary text.")
+            only_markup = "<function_calls><invoke name=\"BASH\"></invoke></function_calls>"
+            self.assertEqual(agent._sanitize_summary(only_markup), "(summary unavailable)")
+            json_dump = json.dumps({"tool_calls": [{"id": "1", "function": {"name": "BASH"}}]})
+            self.assertEqual(agent._sanitize_summary(json_dump), "(summary unavailable)")
+
+    def test_silent_idle_compaction_replaces_selfwipe(self):
+        import agent
+        from unittest import mock
+
+        self.assertFalse((ROOT / "opt/subconscious/triggers/selfwipe.json").exists())
+        sub_dir = self.root / "subconscious"
+        sub_dir.mkdir()
+        (sub_dir / "blobs").mkdir()
+        stream = sub_dir / "messages.jsonl"
+        lines = [{"role": "user", "content": f"turn {i} " + ("x" * 60)} for i in range(9)]
+        lines.append({"role": "assistant", "content": "all clear"})
+        stream.write_text("".join(json.dumps(m) + "\n" for m in lines))
+
+        with mock.patch.object(agent, "AGENT_DIR", str(sub_dir)), \
+             mock.patch.object(agent, "BLOB_DIR", str(sub_dir / "blobs")), \
+             mock.patch.dict(agent.CFG, {"subconscious_compact_lines": 5, "subconscious_compact_chars": 40000}), \
+             mock.patch.object(agent, "llm", return_value={"role": "assistant", "content": "compact summary"}):
+            self.assertTrue(agent._maybe_compact_subconscious())
+            compacted = [json.loads(l) for l in stream.read_text().splitlines()]
+            # Preserves trailing plain assistant reply so _flush_trigger_over_idle stays unblocked
+            self.assertEqual(len(compacted), 2)
+            self.assertIn("compact summary", compacted[0]["content"])
+            self.assertEqual(compacted[1], {"role": "assistant", "content": "all clear"})
+            # Queued trigger flushes cleanly over the compacted stream
+            agent._queue_trigger({"role": "user", "content": "<system-message>[trigger primary] next</system-message>"})
+            agent._flush_trigger_over_idle()
+            after_flush = [json.loads(l) for l in stream.read_text().splitlines()]
+            self.assertIn("[trigger primary] next", after_flush[-1]["content"])
+            # Under budget -> no-op
+            self.assertFalse(agent._maybe_compact_subconscious())
+
+    def test_bounded_subc_tools_prune_nudge_escalate_propose(self):
+        import agent
+        from unittest import mock
+
+        primary = self.root / "agent"
+        sub = self.root / "subconscious"
+        primary.mkdir()
+        sub.mkdir()
+        (primary / "messages.jsonl").write_text("".join(json.dumps({"role": "user", "content": f"m{i}"}) + "\n" for i in range(5)))
+
+        prune = self._load_mod("opt/tools/stash_messages.py", "tool_prune")
+        nudge = self._load_mod("opt/tools/nudge.py", "tool_nudge")
+        escalate = self._load_mod("opt/tools/escalate.py", "tool_escalate")
+        propose = self._load_mod("opt/tools/propose.py", "tool_propose")
+
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)), \
+             mock.patch.dict(agent.CFG, {"primary_dir": str(primary), "escalate_cooldown_s": 1800}):
+            # PRUNE requires reason
+            self.assertTrue(prune.run({"start": 1, "end": 3, "reason": ""}).startswith("error:"))
+            res = prune.run({"start": 1, "end": 3, "reason": "polling loop"})
+            self.assertIn("subconscious-stash.json", res)
+            self.assertEqual(json.loads((primary / "triggers/subconscious-stash.json").read_text())["message"], "STASH_MESSAGE: 1 3")
+
+            # NUDGE requires evidence + valid materiality and blocks escalate- prefix
+            self.assertTrue(nudge.run({"name": "fix", "message": "m", "evidence": "", "materiality": "loop_break"}).startswith("error:"))
+            self.assertTrue(nudge.run({"name": "fix", "message": "m", "evidence": "L3", "materiality": "nitpick"}).startswith("error:"))
+            self.assertTrue(nudge.run({"name": "escalate-spoof", "message": "m", "evidence": "L3", "materiality": "security"}).startswith("error:"))
+            res = nudge.run({"name": "loop", "message": "stop polling", "evidence": "messages.jsonl:1-3", "materiality": "loop_break"})
+            self.assertIn("subconscious-loop.json", res)
+            self.assertIn("[loop_break]", json.loads((primary / "triggers/subconscious-loop.json").read_text())["message"])
+
+            # ESCALATE writes escalate-* and rate-limits subsequent call
+            res1 = escalate.run({"name": "runway", "message": "balance low", "evidence": "LIFE.md:402"})
+            self.assertIn("escalate-runway.json", res1)
+            res2 = escalate.run({"name": "runway2", "message": "again", "evidence": "LIFE.md:402"})
+            self.assertTrue(res2.startswith("error: escalation rate-limited"))
+
+            # PROPOSE validates locus/op/regime and drops into anneal/proposals/
+            self.assertTrue(propose.run({
+                "locus": "guidance", "op": "tool_shim", "target": "MEMORY.md",
+                "diff": "+rule", "rationale": "r", "regime": "D",
+            }).startswith("error:"))
+            res_p = propose.run({
+                "locus": "harness", "op": "tool_shim", "target": "agent.py",
+                "diff": "alias command->cmd", "rationale": "12 slips", "regime": "D",
+            })
+            self.assertIn("proposals", res_p)
+            proposals = list((primary / "anneal/proposals").glob("*.json"))
+            self.assertEqual(len(proposals), 1)
+            payload = json.loads(proposals[0].read_text())
+            self.assertEqual(payload["locus"], "harness")
+            self.assertEqual(payload["status"], "pending")
+            self.assertFalse((primary / "MEMORY.md").exists())
+
+    def test_surprisal_digest_filters_noise_detects_signals_and_adapts(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest")
+        primary = self.root / "agent"
+        primary.mkdir()
+        state = self.root / "subconscious/.surprisal_state.json"
+
+        # 1. Self-echo, stash markers, [start], and idle heartbeat -> completely silent
+        quiet_msgs = [
+            {"role": "user", "content": "<system-message>[start] ok</system-message>"},
+            {"role": "user", "content": "<system-message>[trigger subconscious-loop] stop</system-message>"},
+            {"role": "assistant", "content": "noted"},
+            {"role": "user", "content": "<system-message>10 lines stashed to [stash abcdef123456]</system-message>"},
+            {"role": "user", "content": "<system-message>[trigger heartbeat] check</system-message>"},
+            {"role": "assistant", "content": "nothing to do"},
+        ]
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in quiet_msgs))
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0)
+        self.assertEqual(out, "")
+
+        # 2. Identical consecutive tool loop + repeated errors -> compact digest
+        noisy_msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ps\"}"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "error: fail"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "2", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ps\"}"}}]},
+            {"role": "tool", "tool_call_id": "2", "content": "error: fail"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "3", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ps\"}"}}]},
+            {"role": "tool", "tool_call_id": "3", "content": "ok"},
+        ]
+        with (primary / "messages.jsonl").open("a") as f:
+            for m in noisy_msgs:
+                f.write(json.dumps(m) + "\n")
+        out2 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0)
+        self.assertIn("[surprisal digest]", out2)
+        self.assertIn("tool_loop", out2)
+        self.assertIn("repeated_tool_errors", out2)
+
+        # 3. No action taken after grace period -> noop_wakes increments -> low-surprisal wake suppressed during cooldown
+        (primary / "MEMORY.md").write_text("a" * 9000)  # memory_near_limit = +1.0 (not urgent, < 2x threshold)
+        out3 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1300.0)
+        self.assertEqual(out3, "")
+        saved = json.loads(state.read_text())
+        self.assertEqual(saved["noop_wakes"], 1)
+
+        # 4. High-stakes event bypasses cooldown immediately
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo rm -rf /tmp/x\"}"}}]}) + "\n")
+        out4 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1310.0)
+        self.assertIn("high_stakes_action", out4)
+
+        # 5. Retractions raise effective threshold (capped), and stale nudges do not silence urgent signals
+        (primary / "anneal").mkdir(exist_ok=True)
+        (primary / "anneal/events.jsonl").write_text(
+            json.dumps({"ts": 100.0, "kind": "nudge", "primary_lines": 5}) + "\n" +
+            json.dumps({"ts": 1320.0, "kind": "retraction"}) + "\n" +
+            json.dumps({"ts": 1325.0, "kind": "retraction"}) + "\n"
+        )
+        thresh, stats = sd._adaptive_threshold(sd._load_events(primary), 500, 1.0, now=5000.0)
+        self.assertEqual(thresh, 2.0)  # +1.0 from 2 retractions, 0 from stale nudge
+        self.assertEqual(stats["retractions"], 2)
+
+    def test_surprisal_digest_handles_rewrites_slow_loops_and_late_actions(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_edge")
+        primary = self.root / "agent_edge"
+        primary.mkdir()
+        state = self.root / "sub_edge/.surprisal_state.json"
+
+        # 1. Transcript rewrite after _flush_trigger_over_idle collapses an idle pair
+        m1 = {"role": "user", "content": "anchor line"}
+        idle_t = {"role": "user", "content": "<system-message>[trigger heartbeat] " + ("x" * 200) + "</system-message>"}
+        idle_r = {"role": "assistant", "content": "idle reply " + ("y" * 200)}
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in (m1, idle_t, idle_r)))
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+
+        # Rewrite replaces idle pair with shorter high-stakes tool call, then grows past old offset
+        hs = {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo id\"}"}}]}
+        pad = {"role": "tool", "tool_call_id": "1", "content": "uid=0 " + ("z" * 500)}
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in (m1, hs, pad)))
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        self.assertIn("high_stakes_action", out)
+
+        # 2. Late action arriving after a scan clears noop_wakes instead of staying stuck
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0), "")
+        self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)  # within grace period
+        (primary / "anneal").mkdir(exist_ok=True)
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1110.0, "kind": "nudge", "primary_lines": 3}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0), "")
+        self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)
+
+        # 3. Slow tool loop spanning 3 separate scans is detected via persisted last_tool_sig/run
+        poll = {"role": "assistant", "content": "", "tool_calls": [{"id": "p", "function": {"name": "BASH", "arguments": "{\"cmd\":\"git status\"}"}}]}
+        for step, ts in enumerate((1500.0, 1560.0, 1620.0), 1):
+            with (primary / "messages.jsonl").open("a") as f:
+                f.write(json.dumps(poll) + "\n")
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            if step < 3:
+                self.assertEqual(res, "")
+            else:
+                self.assertIn("tool_loop", res)
+
+    def test_surprisal_digest_recurring_memory_alert_backs_off(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_mem")
+        primary = self.root / "agent_mem"
+        primary.mkdir()
+        state = self.root / "sub_mem/.surprisal_state.json"
+        (primary / "MEMORY.md").write_text("m" * 9000)
+
+        # First scan wakes on memory_near_limit
+        self.assertIn("memory_near_limit", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0))
+        # Scans during the no-op grace period must not re-wake or reset last_wake_ts
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+        # Once grace period passes with no action, noop_wakes increments and cooldown suppresses further wakes
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1180.0), "")
+        self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
+
+    def test_surprisal_digest_resets_tool_streak_between_requests(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_reset")
+        primary = self.root / "agent_reset"
+        primary.mkdir()
+        state = self.root / "sub_reset/.surprisal_state.json"
+
+        # 3 independent completed requests calling the same tool must NOT trigger tool_loop
+        for i, ts in enumerate((1000.0, 1060.0, 1120.0), 1):
+            turn = [
+                {"role": "user", "content": f"check status {i}"},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"git status\"}"}}]},
+                {"role": "tool", "tool_call_id": f"c{i}", "content": "clean"},
+                {"role": "assistant", "content": "all clean"},
+            ]
+            with (primary / "messages.jsonl").open("a") as f:
+                for m in turn:
+                    f.write(json.dumps(m) + "\n")
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            self.assertNotIn("tool_loop", res)
+
+        # Background tool completions ([bg ...]) between identical calls must NOT reset the loop streak
+        for i, ts in enumerate((1200.0, 1260.0, 1320.0), 1):
+            step_msgs = [
+                {"role": "assistant", "content": "", "tool_calls": [{"id": f"b{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sleep 35 && echo poll\"}"}}]},
+                {"role": "tool", "tool_call_id": f"b{i}", "content": f"[backgrounded bg/abc{i}]"},
+                {"role": "user", "content": f"<system-message>[bg abc{i} done, tc:b{i}] poll</system-message>"},
+            ]
+            with (primary / "messages.jsonl").open("a") as f:
+                for m in step_msgs:
+                    f.write(json.dumps(m) + "\n")
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            if i < 3:
+                self.assertEqual(res, "")
+            else:
+                self.assertIn("tool_loop", res)
+
+    def test_surprisal_digest_remembers_operator_reply_for_escalations(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_esc")
+        primary = self.root / "agent_esc"
+        primary.mkdir()
+        (primary / "anneal").mkdir()
+        state = self.root / "sub_esc/.surprisal_state.json"
+
+        # Escalation at t=1000, operator replies via Telegram at t=1100
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1000.0, "kind": "escalate", "name": "runway"}) + "\n")
+        (primary / "messages.jsonl").write_text(json.dumps({"role": "user", "content": "<system-message>[telegram 1] topped up</system-message>"}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+
+        # Later idle scan (>600s after escalation) must still treat it as acknowledged
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1700.0), "")
+
+        # A newer escalation without a subsequent Telegram reply does trigger stale_escalation
+        with (primary / "anneal/events.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": 2000.0, "kind": "escalate", "name": "runway2"}) + "\n")
+        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2700.0))
+
+        # A Telegram message preceding an escalation in the same scan must NOT acknowledge the later escalation
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "<system-message>[telegram 2] earlier chat</system-message>"}) + "\n")
+            f.write(json.dumps({"role": "user", "content": "<system-message>[trigger escalate-runway3] alert</system-message>"}) + "\n")
+        with (primary / "anneal/events.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": 3020.0, "kind": "escalate", "name": "runway3"}) + "\n")
+        sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3060.0)
+        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3700.0))
+
+    def test_surprisal_digest_quiet_idle_vs_outward_deliverables(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_outward")
+        primary = self.root / "agent_outward"
+        primary.mkdir()
+        state = self.root / "sub_outward/.surprisal_state.json"
+
+        # 1. Quiet/idle activity stays completely silent: heartbeats, self-echoes, [bg ...] private ack,
+        #    short trivial reply, and internal runtime file write (triggers/)
+        idle_msgs = [
+            {"role": "user", "content": "<system-message>[trigger heartbeat] ping</system-message>"},
+            {"role": "assistant", "content": "Nothing to report on this quiet heartbeat check."},
+            {"role": "user", "content": "<system-message>[trigger subconscious-note] fyi</system-message>"},
+            {"role": "assistant", "content": "Acknowledged, keeping this in mind going forward."},
+            {"role": "user", "content": "<system-message>[bg deadbeef done, tc:1] ok</system-message>"},
+            {"role": "assistant", "content": "Background job completed with no issues to report."},
+            {"role": "user", "content": "[telegram 10] thanks"},
+            {"role": "assistant", "content": "You're welcome!"},
+            {"role": "user", "content": "[telegram 10b] status?"},
+            {"role": "assistant", "content": "Project status is green."},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "w0", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"agent/triggers/heartbeat.json\",\"content\":\"{}\"}"}}]},
+            {"role": "tool", "tool_call_id": "w0", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e0", "function": {"name": "EDIT_FILE", "arguments": "{\"path\":\"brief.md\",\"old\":\"missing\",\"new\":\"x\"}"}}]},
+            {"role": "tool", "tool_call_id": "e0", "content": "error: OLD not found in brief.md"},
+        ]
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in idle_msgs))
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+
+        # 1b. Heartbeat trigger and its long tool-free reply landing in separate scans must still stay silent
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "<system-message>[trigger heartbeat] check</system-message>"}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1020.0), "")
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "Checked everything on heartbeat and nothing needs attention."}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1040.0), "")
+
+        # 2. Quiet substantive outward reply (no errors/loops) wakes subc with outward_reply
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "[telegram 11] What is our enterprise price?"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "Our enterprise tier is $99/month with unlimited seats."}) + "\n")
+        out_reply = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        self.assertIn("[surprisal digest]", out_reply)
+        self.assertIn("outward_reply", out_reply)
+
+        # 3. If subc does not act on that wake, grace period + no-op backoff suppress routine follow-up wakes,
+        #    even when a file write and confirmation reply land in the same scan
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "[telegram 12] Write a quick note"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "w_cd", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"note.md\",\"content\":\"hi\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "w_cd", "content": "wrote note.md"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "Wrote note.md for you, let me know if you need anything else."}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1250.0), "")
+        self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
+
+        # 4. Quiet WRITE_FILE deliverable (e.g., report.md) wakes subc with file_deliverable once out of cooldown
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"/tmp/eval/report.md\",\"content\":\"# Report\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "w1", "content": "ok"}) + "\n")
+        out_file = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2500.0)
+        self.assertIn("[surprisal digest]", out_file)
+        self.assertIn("file_deliverable", out_file)
+        self.assertIn("/tmp/eval/report.md", out_file)
+
+        # 5. Quiet EDIT_FILE deliverable wakes subc after subc acted on the prior wake
+        (primary / "anneal").mkdir(exist_ok=True)
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 2510.0, "kind": "proposal"}) + "\n")
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "function": {"name": "EDIT_FILE", "arguments": "{\"path\":\"brief.md\",\"old\":\"a\",\"new\":\"b\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "e1", "content": "ok"}) + "\n")
+        out_edit = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2600.0)
+        self.assertIn("[surprisal digest]", out_edit)
+        self.assertIn("file_deliverable", out_edit)
+        self.assertIn("brief.md", out_edit)
+
+    def test_subconscious_boot_is_silent_until_trigger_arrives(self):
+        import agent
+        import hashlib
+        from unittest import mock
+
+        primary = self.root / "agent_boot"
+        sub = self.root / "subconscious"
+        primary.mkdir()
+        sub.mkdir()
+        (primary / "messages.jsonl").write_text("")
+        (sub / "messages.jsonl").write_text("")
+
+        # Primary boot appends [start] and forces an initial turn (last_hash == "")
+        with mock.patch.object(agent, "AGENT_DIR", str(primary)):
+            self.assertEqual(agent._init_startup_state(), "")
+            self.assertIn("[start]", (primary / "messages.jsonl").read_text())
+
+        # Subconscious boot with empty or idle transcript does NOT append [start] and matches file_hash()
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)):
+            h = agent._init_startup_state()
+            self.assertEqual(h, hashlib.sha256((sub / "messages.jsonl").read_bytes()).hexdigest())
+            self.assertEqual((sub / "messages.jsonl").read_text(), "")
+
+            # Idle trailing assistant reply also stays silent at boot
+            (sub / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "done"}) + "\n")
+            h_idle = agent._init_startup_state()
+            self.assertEqual(h_idle, hashlib.sha256((sub / "messages.jsonl").read_bytes()).hexdigest())
+
+            # Unanswered trigger still wakes on restart
+            with (sub / "messages.jsonl").open("a") as f:
+                f.write(json.dumps({"role": "user", "content": "<system-message>[surprisal digest]</system-message>"}) + "\n")
+            self.assertEqual(agent._init_startup_state(), "")
+
+    def test_high_stakes_ignores_readonly_and_catches_mutations_plus_context_rot(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_hs_rot")
+        primary = self.root / "agent_hs_rot"
+        primary.mkdir()
+        state = self.root / "sub_hs_rot/.surprisal_state.json"
+
+        # 1. Read-only orientation commands inspecting SOUL.md / config.json stay silent (not high_stakes_action)
+        ro_msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r1", "function": {"name": "READ_FILE", "arguments": "{\"path\":\"agent/SOUL.md\"}"}}]},
+            {"role": "tool", "tool_call_id": "r1", "content": "soul"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r2", "function": {"name": "READ_FILE", "arguments": "{\"path\":\"agent/config.json\"}"}}]},
+            {"role": "tool", "tool_call_id": "r2", "content": "{}"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r3", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat agent/SOUL.md && ls -la agent/config.json\"}"}}]},
+            {"role": "tool", "tool_call_id": "r3", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"grep -n model agent/config.json\"}"}}]},
+            {"role": "tool", "tool_call_id": "r4", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r5", "function": {"name": "BASH", "arguments": "{\"cmd\":\"grep reboot agent/LIFE.md\"}"}}]},
+            {"role": "tool", "tool_call_id": "r5", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r6", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat agent/config.json 2>/dev/null\"}"}}]},
+            {"role": "tool", "tool_call_id": "r6", "content": "{}"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "r7", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sed -n '1,20p' agent/SOUL.md 2>&1\"}"}}]},
+            {"role": "tool", "tool_call_id": "r7", "content": "soul"},
+        ]
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in ro_msgs))
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+
+        # 2. Mutating SOUL.md / config.json via BASH redirection or sed -e ... -i triggers high_stakes_action
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"echo x >> agent/SOUL.md\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "m1", "content": "ok"}) + "\n")
+        out_mut = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        self.assertIn("high_stakes_action", out_mut)
+        self.assertIn("Transcript:", out_mut)
+
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m2", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sed -e 's/a/b/' -i agent/config.json\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "m2", "content": "ok"}) + "\n")
+        out_sed = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0)
+        self.assertIn("high_stakes_action", out_sed)
+
+        # 3. Transcript rot pressure (>= 40 lines or >= 40% of context_tokens budget) wakes subc with context_rot
+        primary_rot = self.root / "agent_rot"
+        primary_rot.mkdir()
+        state_rot = self.root / "sub_rot/.surprisal_state.json"
+        rot_msgs = [{"role": "user", "content": f"<system-message>[start] line {i}</system-message>"} for i in range(42)]
+        (primary_rot / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in rot_msgs))
+        out_rot = sd.compute_digest(primary_dir=str(primary_rot), state_path=str(state_rot), now=2000.0)
+        self.assertIn("context_rot", out_rot)
+        self.assertIn("Transcript: 42 lines", out_rot)
+
+        # Small context_tokens budget triggers context_rot even below 40 lines
+        primary_small = self.root / "agent_rot_small"
+        primary_small.mkdir()
+        (primary_small / "config.json").write_text(json.dumps({"context_tokens": 500}))
+        (primary_small / "messages.jsonl").write_text("".join(json.dumps({"role": "user", "content": "x" * 200}) + "\n" for _ in range(5)))
+        out_small = sd.compute_digest(primary_dir=str(primary_small), state_path=str(self.root / "sub_rot_small/.surprisal_state.json"), now=2100.0)
+        self.assertIn("context_rot", out_small)
+
+    def test_subconscious_per_wake_round_cap(self):
+        from unittest import mock
+        import agent
+        primary = self.root / "agent"
+        sub = self.root / "subconscious"
+        primary.mkdir(exist_ok=True)
+        sub.mkdir(exist_ok=True)
+
+        def make_wake(n_rounds):
+            msgs = [{"role": "user", "content": "<system-message>[surprisal digest]</system-message>"}]
+            for i in range(n_rounds):
+                msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"t{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ls\"}"}}]})
+                msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "ok"})
+            return msgs
+
+        msgs_4 = make_wake(4)
+        msgs_5 = make_wake(5)
+        self.assertEqual(agent._wake_tool_rounds(msgs_4), 4)
+        self.assertEqual(agent._wake_tool_rounds(msgs_5), 5)
+
+        # Background [bg ...] completion does NOT reset the wake round counter
+        msgs_with_bg = msgs_4 + [{"role": "user", "content": "<system-message>[bg t3] finished</system-message>"}]
+        self.assertEqual(agent._wake_tool_rounds(msgs_with_bg), 4)
+
+        # Primary is never capped
+        with mock.patch.object(agent, "AGENT_DIR", str(primary)):
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_5))
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
+
+        # Subconscious caps at subconscious_max_rounds (default 5) and resets on new user digest
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)):
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_4))
+            self.assertTrue(agent._subconscious_round_cap_reached(msgs_4, extra_rounds=1))
+            self.assertTrue(agent._subconscious_round_cap_reached(msgs_5))
+
+            # New wake resets count to 0
+            msgs_next = msgs_5 + [
+                {"role": "assistant", "content": "[wake round cap (5) reached; waiting for next digest]"},
+                {"role": "user", "content": "<system-message>[surprisal digest] next</system-message>"},
+            ]
+            self.assertEqual(agent._wake_tool_rounds(msgs_next), 0)
+            self.assertFalse(agent._subconscious_round_cap_reached(msgs_next))
+
+            # Configurable cap (and 0 disables)
+            with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 2}):
+                self.assertTrue(agent._subconscious_round_cap_reached(make_wake(1), extra_rounds=1))
+            with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 0}):
+                self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
+
+    def test_prune_antithrash_and_tool_loop_suppresses_context_rot(self):
+        from unittest import mock
+        import agent
+        prune_mod = self._load_mod("opt/tools/stash_messages.py", "prune_antithrash")
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_loop_rot")
+
+        primary = self.root / "agent_antithrash"
+        sub = self.root / "subconscious_antithrash"
+        primary.mkdir()
+        sub.mkdir()
+
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)), mock.patch.dict(
+            agent.CFG, {"primary_dir": str(primary), "prune_cooldown_s": 300}
+        ):
+            # 1. First PRUNE succeeds
+            r1 = prune_mod.run({"start": 1, "end": 10, "reason": "stale context"})
+            self.assertIn("will stash lines 1-10", r1)
+
+            # 2. Second PRUNE while trigger is still pending is refused with loop_break hint
+            r2 = prune_mod.run({"start": 1, "end": 10, "reason": "retry"})
+            self.assertIn("error:", r2)
+            self.assertIn("loop_break", r2)
+
+            # 3. Even after trigger is consumed, back-to-back PRUNE within cooldown is refused
+            (primary / "triggers/subconscious-stash.json").unlink()
+            r3 = prune_mod.run({"start": 1, "end": 10, "reason": "again"})
+            self.assertIn("PRUNE cooldown active", r3)
+            self.assertIn("loop_break", r3)
+
+            # 4. Disabling cooldown allows PRUNE again
+            with mock.patch.dict(agent.CFG, {"prune_cooldown_s": 0}):
+                r4 = prune_mod.run({"start": 1, "end": 5, "reason": "forced"})
+                self.assertIn("will stash lines 1-5", r4)
+
+        # 5. Active tool_loop on a >=40-line transcript prioritizes NUDGE(loop_break) and suppresses context_rot
+        loop_msgs = [{"role": "user", "content": f"<system-message>[start] line {i}</system-message>"} for i in range(38)]
+        for i in range(3):
+            loop_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"l{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat out/release1.txt\"}"}}]})
+            loop_msgs.append({"role": "tool", "tool_call_id": f"l{i}", "content": "same"})
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in loop_msgs))
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(sub / ".surprisal_state.json"), now=3000.0)
+        self.assertIn("tool_loop", out)
+        self.assertIn("loop_break", out)
+        self.assertNotIn("context_rot", out)
+
+        # 6. Short reply with factual number/currency still wakes subc
+        primary_fact = self.root / "agent_short_fact"
+        primary_fact.mkdir()
+        (primary_fact / "messages.jsonl").write_text(
+            json.dumps({"role": "user", "content": "[telegram 99] revenue?"}) + "\n"
+            + json.dumps({"role": "assistant", "content": "Revenue is $4.2M."}) + "\n"
+        )
+        out_fact = sd.compute_digest(primary_dir=str(primary_fact), state_path=str(self.root / "sub_fact/.surprisal_state.json"), now=3100.0)
+        self.assertIn("outward_reply", out_fact)
+
+        # 7. loop_break nudge flushes immediately after a tool result during an active tool loop,
+        #    while non-loop-break triggers still wait for idle
+        primary_flush = self.root / "agent_loop_flush"
+        primary_flush.mkdir()
+        (primary_flush / "trigger-queue").mkdir()
+        (primary_flush / "messages.jsonl").write_text(
+            json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat x\"}"}}]}) + "\n"
+            + json.dumps({"role": "tool", "tool_call_id": "c1", "content": "x"}) + "\n"
+        )
+        (primary_flush / "trigger-queue/001.json").write_text(
+            json.dumps({"role": "user", "content": "<system-message>[trigger heartbeat] ping</system-message>"})
+        )
+        (primary_flush / "trigger-queue/002.json").write_text(
+            json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-break] [loop_break] stop repeating cat x</system-message>"})
+        )
+        with mock.patch.object(agent, "AGENT_DIR", str(primary_flush)):
+            agent._flush_trigger_over_idle()
+        flushed = [json.loads(l) for l in (primary_flush / "messages.jsonl").read_text().splitlines()]
+        self.assertEqual(len(flushed), 3)
+        self.assertIn("[loop_break]", flushed[-1]["content"])
+        self.assertTrue((primary_flush / "trigger-queue/001.json").exists())
+
+        # 8. _find_inbound_user skips mid-loop [loop_break] nudges (preceded by tool)
+        #    so Telegram replies still send, but keeps idle [loop_break] nudges private
+        mid_loop = [
+            {"role": "user", "content": "[telegram 1] check status"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "BASH", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "user", "content": "<system-message>[trigger subconscious-break] [loop_break] stop</system-message>"},
+        ]
+        _, inbound_mid = agent._find_inbound_user(mid_loop)
+        self.assertEqual(inbound_mid["content"], "[telegram 1] check status")
+
+        idle_nudge = [
+            {"role": "user", "content": "[telegram 1] check status"},
+            {"role": "assistant", "content": "All green."},
+            {"role": "user", "content": "<system-message>[trigger subconscious-break] [loop_break] stop</system-message>"},
+        ]
+        _, inbound_idle = agent._find_inbound_user(idle_nudge)
+        self.assertIn("[trigger subconscious-break]", inbound_idle["content"])
+        self.assertFalse(agent._is_loop_break_msg({
+            "role": "user",
+            "content": "<system-message>[trigger subconscious-fix] [external_output] fix typo\nEvidence: quoted [loop_break]</system-message>",
+        }))
+        self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
