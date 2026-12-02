@@ -325,7 +325,9 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         stats = anneal.run_pass(self.primary, memory_limit=40)  # pressure would re-condense a re-expanded rule at once
         self.assertEqual((stats["reexpanded"], stats["promotions"]), (0, 1))
         self.assertEqual(_units(self.primary)["footer"]["granularity"], "evicted")
-        self.assertIn(fine, (self.primary / "blobs" / blob).read_text())
+        promo = next(e for e in _edits(self.primary) if e.get("kind") == "harness_promotion")
+        self.assertEqual(promo["archive_ref"], blob)  # the guard proposal points at the fine rule it replaces
+        self.assertIn(fine, (self.primary / "blobs" / promo["archive_ref"]).read_text())
 
     def test_lookups_that_favour_the_fine_form_never_count_toward_eviction(self):
         blob = anneal._archive_blob(self.primary, "Always append Checksum: OK to release manifests, then re-run the footer check.")
