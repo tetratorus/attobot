@@ -28,6 +28,7 @@ OWNER_CORRECTION_RE = re.compile(  # wrongness is asserted or negated correctnes
     r"|(?<!nothing )(?<!anything )(?<!not )\b(?:wrong|incorrect|inaccurate|mistaken|typo|redo|undo|revert|retract|not now)\b"
     r"|(?<!no )(?<!not a )(?<!no )(?<!without )(?<!any )\bmistakes?\b|(?<!don't )(?<!dont )(?<!never )\bstop\b"
     r"|\b(?:not|isn't|wasn't|aren't)\s+(?:quite\s+|exactly\s+|really\s+)?(?:right|true|correct|accurate|what i)"
+    r"|(?:n't|\bnot|\bnever|\bfailed to|\bforgot to)(?:\s+\w+){0,2}\s+fix"
     r"|\b(?:you (?:said|wrote)|should (?:have been|say|read)|i (?:said|meant|asked for))\b|\bnot\s+[$€£]?\d"
     r"|\bshould\s+(?:be|say)\s+[$€£]?\d",
     re.IGNORECASE)
@@ -37,10 +38,10 @@ def owner_verdict(messages):
     for m in messages:
         body = re.sub(r"^<system-message>|</system-message>$", "", str(m.get("content") or "")) if isinstance(m, dict) and m.get("role") == "user" else ""
         if body.startswith("[telegram "):
-            text = OWNER_PRAISED_FIX_RE.sub("", body.split("]", 1)[-1].replace("\u2019", "'"))
+            text = OWNER_PRAISED_FIX_RE.sub(r"\1", body.split("]", 1)[-1].replace("\u2019", "'"))
             return "corrected" if OWNER_CORRECTION_RE.search(text) else "confirmed"
     return None
-OWNER_PRAISED_FIX_RE = re.compile(r"(?<!n't )(?<!not )(?<!never )\bfix(?:ed|ing)\s+(?:(?:the|those|these|that|this|my|your|our|all|both|each|every|a|some)\s+)?(?:(?:\d+|two|three|four|five|few|several|many)\s+)?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # praise for a repair, not a correction
+OWNER_PRAISED_FIX_RE = re.compile(r"\b(fix(?:ed|ing))\s+(?:(?:the|those|these|that|this|my|your|our|all|both|each|every|a|some)\s+)?(?:(?:\d+|two|three|four|five|few|several|many)\s+)?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # a repaired mistake is mentioned, not asserted: only the noun leaves, a negated repair still corrects
 
 def in_flight(primary):
     """Trigger names of acts still on their way to the primary (trigger file, queue, or a stash directive not yet landed)."""
