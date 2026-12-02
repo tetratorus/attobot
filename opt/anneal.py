@@ -104,7 +104,14 @@ def save_ledger(path, data):
     with ledger(pathlib.Path(path).parent.parent) as cur:  # an older digest owns only its wake: elements
         cur.update({k: v for k, v in data.items() if k.startswith("wake:")})
 
-ledger_choose, ledger_settle = choose, settle  # for digests copied before the one-element engine
+def ledger_choose(ledger, key, prior=(OWNER_START_INERTIA, 0.0), bounded=True, rng=None, ctx=None):
+    """For digests copied before the one-element engine: the larger side of the (w, l) prior names state and inertia."""
+    return choose(ledger, key, max(prior), "act" if prior[0] >= prior[1] else "rest", bounded, ctx)
+
+def ledger_mean(ledger, key, arm="act"):
+    return float((ledger.get(key) or {}).get("state", "act") == arm)
+
+ledger_settle = settle
 
 # ---------- guidance elements ----------
 
@@ -418,7 +425,8 @@ def _adopt_legacy(adir, L, stats):
                 _handle_blob_lookup(adir, L, {"hash": u["archive_ref"], "ts": u.get("updated_at")}, stats)
     for e in old.get("edits") or []:
         if isinstance(e, dict) and e.get("id"):
-            element(L, f"edit:{e['id']}", I=0.0, state="rest", **{k: v for k, v in e.items() if k not in ("act", "rest", "ship", "inertia")})
+            element(L, f"edit:{e['id']}", I=0.0, state="rest", **{"bits": REGIME_BITS.get(e.get("regime"), 8),
+                    **{k: v for k, v in e.items() if k not in ("act", "rest", "ship", "inertia")}})
 
 def _write_views(anneal_dir, L):
     """Read-only views of the ledger for readers of the older files."""
