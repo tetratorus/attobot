@@ -692,6 +692,64 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertNotIn("open", el)
 
 
+    # 4. Condensation is an element: scored by relief that lasts, never by the signature it removes itself
+    def test_prune_waits_for_its_stash_and_settles_on_lasting_relief(self):
+        prune = _load_mod("prune_one_law", "opt/tools/stash_messages.py")
+
+        def run_prune(start, end):
+            with mock.patch.object(agent, "AGENT_DIR", str(self.sub)), mock.patch.dict(agent.CFG, {"primary_dir": str(self.primary)}):
+                return prune.run({"start": start, "end": end, "reason": "stale"})
+
+        def land(n, h):  # the primary executes the directive: n lines become one stash marker
+            for t in (self.primary / "triggers").glob("*.json"):
+                t.unlink()
+            rows = (self.primary / "messages.jsonl").read_text().splitlines()
+            (self.primary / "blobs").mkdir(exist_ok=True)
+            (self.primary / "blobs" / h).write_text("stashed lines")
+            marker = json.dumps({"role": "user", "content": f"<system-message>\n{n} lines stashed to [stash {h}]. \nsummary: s</system-message>"})
+            (self.primary / "messages.jsonl").write_text("\n".join([marker] + rows[n:]) + "\n")
+
+        rot = lambda k: [("assistant", f"step {i}") for i in range(k)]
+        self._say(*rot(40))
+        self.assertIn("context_rot", self._digest(1000.0))
+        self.assertIn("will stash lines 1-30", run_prune(1, 30))
+        queued = self.primary / "trigger-queue" / "001.json"  # the primary is busy: the directive waits in its queue
+        queued.parent.mkdir()
+        (self.primary / "triggers" / "subconscious-stash.json").unlink()
+        queued.write_text(json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 30</system-message>"}))
+        self.assertEqual(self.law.in_flight(self.primary), {"prune"})
+        self.assertIn("error:", run_prune(1, 30))  # its line numbers are stale once the pending stash lands
+        self._say(("assistant", "still busy"))
+        self.assertEqual(self._digest(1060.0), "")  # an act still on its way is no evidence: no loss, no re-wake
+        self.assertEqual(self._ledger()["wake:context_rot"]["x"], 0.0)
+
+        queued.unlink()
+        land(30, "aaaaaaaaaaaa")
+        self._digest(1120.0)
+        self.assertTrue(self._ledger()["wake:context_rot"]["open"]["relieved"])  # removing its own signature proves nothing yet
+        self._say(*rot(30))
+        self.assertIn("context_rot", self._digest(1180.0))  # pressure regrew only after 30 turns of relief: a win
+        el = self._ledger()["wake:context_rot"]
+        self.assertEqual((el["I"], el["x"]), (9.0, 0.0))
+
+        self.assertIn("will stash", run_prune(1, 30))
+        land(30, "bbbbbbbbbbbb")
+        self._digest(1240.0)
+        _append_event(self.primary, {"ts": 1250.0, "kind": "blob_lookup", "hash": "bbbbbbbbbbbb"})
+        self._say(("assistant", "needed that detail back"))
+        self._digest(1300.0)  # the condensed detail was looked up again: a loss
+        el = self._ledger()["wake:context_rot"]
+        self.assertEqual((el["I"], round(el["x"], 3)), (9.0, 0.585))
+
+        self._say(*rot(30))
+        self.assertIn("context_rot", self._digest(1360.0))
+        self.assertIn("will stash", run_prune(1, 3))
+        land(3, "cccccccccccc")
+        self._digest(1420.0)  # a token prune that leaves the pressure in place: a loss
+        el = self._ledger()["wake:context_rot"]
+        self.assertEqual((el["I"], round(el["x"], 3)), (9.0, 1.17))
+
+
 class SurprisalInertiaCrackTests(unittest.TestCase):
     """Falsification tests for the (state, I, x) law: each fails on the law that inherits inertia, banks credit below zero, or freezes censored rests."""
 

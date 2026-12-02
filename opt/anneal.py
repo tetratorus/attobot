@@ -40,6 +40,18 @@ def owner_verdict(messages):
             return "corrected" if OWNER_CORRECTION_RE.search(body.split("]", 1)[-1].replace("\u2019", "'")) else "confirmed"
     return None
 
+def in_flight(primary):
+    """Acts still on their way to the primary (trigger file or queue): none has had a chance to work yet."""
+    primary, names = pathlib.Path(primary), []
+    names += [t.stem for t in (primary / "triggers").glob("*.json")]
+    for q in (primary / "trigger-queue").glob("*.json"):
+        try:
+            names += re.findall(r"\[trigger ([^\]\s]+)\]", json.loads(q.read_text()).get("content") or "")
+        except (OSError, ValueError, AttributeError):
+            continue
+    return {"prune" if n == "subconscious-stash" else "nudge" if n.startswith("subconscious-") else "escalate"
+            for n in names if n.startswith(("subconscious-", "escalate-"))}
+
 def _read_json(path, default):
     try:
         data = json.loads(path.read_text())
