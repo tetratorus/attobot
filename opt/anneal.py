@@ -405,16 +405,9 @@ def _archive_of(agent_dir, u):
     p = pathlib.Path(agent_dir) / "blobs" / str(u.get("archive_ref") or "")
     return p if u.get("granularity") != "fine" and u.get("reexpandable", True) and u.get("archive_ref") and p.is_file() else None
 
-def _lost(L, u, agent_dir, ts, stats):
-    """A certain loss (v = 0, a deterministic check) for the unit's current form. On a switch a condensed form
-    re-expands; True means it lost and nothing finer is left to return to."""
-    if settle(L, f"unit:{u['id']}", 0.0, arm=u["state"], bits=REGIME_BITS["D"])["turn"] != "switch":
-        return False
-    if p := _archive_of(agent_dir, u):
-        u.update(state="act", x=0.0, text=p.read_text().strip(), granularity="fine", updated_at=ts)
-        stats["reexpanded"] += 1
-        return False
-    return True
+def _lost(L, u):
+    """A certain loss (v = 0, a deterministic check) for the unit's current form; True on the switch it brings."""
+    return settle(L, f"unit:{u['id']}", 0.0, arm=u["state"], bits=REGIME_BITS["D"])["turn"] == "switch"
 
 def _handle_deviation(agent_dir, L, ev, stats, emitted):
     """A deviation recurring while its rule renders is a loss for the rule's locus (5.6): once its absence wins, the rule
@@ -426,7 +419,7 @@ def _handle_deviation(agent_dir, L, ev, stats, emitted):
     for u in _live(L):
         if (u.get("deviation_key") != dev_key and u.get("id") != dev_key) or ts <= float(u.get("created_at", 0.0)):
             continue
-        if not _lost(L, u, agent_dir, ts, stats):
+        if not _lost(L, u):
             continue
         blob = _evict_unit(agent_dir, u, now=ts)
         rat = f"Mnemonic failure: '{u['id']}' rendered while '{dev_key}' recurred until its absence won ({inertia(u):.1f} bits)."
@@ -440,8 +433,9 @@ def _handle_blob_lookup(agent_dir, L, ev, stats):
     """A lookup is an occasion the condensed (or absent) form lost to the fine form it replaced (5.7)."""
     h, ts = (ev.get("hash") or "").strip(), float(ev.get("ts") or time.time())
     for key, u in (list(L.items()) if h else ()):
-        if key.startswith("unit:") and u.get("archive_ref") == h and _archive_of(agent_dir, u):
-            _lost(L, u, agent_dir, ts, stats)
+        if key.startswith("unit:") and u.get("archive_ref") == h and (p := _archive_of(agent_dir, u)) and _lost(L, u):
+            u.update(state="act", x=0.0, text=p.read_text().strip(), granularity="fine", updated_at=ts)
+            stats["reexpanded"] += 1
 
 def render_memory(agent_dir, L, memory_limit=10000, stats=None):
     """Render clean MEMORY.md (no metadata) within memory_limit by coarsening/archiving under pressure."""
