@@ -791,9 +791,12 @@ def _maybe_compact_subconscious():
     except FileNotFoundError:
         return False
     lines = content.splitlines()
-    if len(lines) <= 1 or (len(lines) <= CFG["subconscious_compact_lines"] and len(content) <= CFG["subconscious_compact_chars"]):
+    if len(lines) <= 2 or (len(lines) <= CFG["subconscious_compact_lines"] and len(content) <= CFG["subconscious_compact_chars"]):
         return False
-    res = stash_messages({"start": 1, "end": len(lines)})
+    last = _msg(lines[-1])
+    if last.get("role") != "assistant" or last.get("tool_calls"):
+        return False
+    res = stash_messages({"start": 1, "end": len(lines) - 1})
     if res[:1].isdigit():
         life(f"[silent compact] {res}")
         return True
@@ -950,6 +953,9 @@ def main():
             owe_turn = True
         if not owe_turn:
             _maybe_compact_subconscious()
+            after = load_messages()
+            if after and (after[-1].get("role") != "assistant" or after[-1].get("tool_calls")):
+                owe_turn = True
         last_hash = file_hash()
         _flush_trigger_over_idle()
 

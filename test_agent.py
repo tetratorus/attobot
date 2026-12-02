@@ -337,7 +337,8 @@ time.sleep(60)
         sub_dir.mkdir()
         (sub_dir / "blobs").mkdir()
         stream = sub_dir / "messages.jsonl"
-        lines = [{"role": "user", "content": f"turn {i} " + ("x" * 60)} for i in range(10)]
+        lines = [{"role": "user", "content": f"turn {i} " + ("x" * 60)} for i in range(9)]
+        lines.append({"role": "assistant", "content": "all clear"})
         stream.write_text("".join(json.dumps(m) + "\n" for m in lines))
 
         with mock.patch.object(agent, "AGENT_DIR", str(sub_dir)), \
@@ -345,10 +346,17 @@ time.sleep(60)
              mock.patch.dict(agent.CFG, {"subconscious_compact_lines": 5, "subconscious_compact_chars": 40000}), \
              mock.patch.object(agent, "llm", return_value={"role": "assistant", "content": "compact summary"}):
             self.assertTrue(agent._maybe_compact_subconscious())
-            compacted = stream.read_text().splitlines()
-            self.assertEqual(len(compacted), 1)
-            self.assertIn("compact summary", compacted[0])
-            # Second call is a no-op (under budget)
+            compacted = [json.loads(l) for l in stream.read_text().splitlines()]
+            # Preserves trailing plain assistant reply so _flush_trigger_over_idle stays unblocked
+            self.assertEqual(len(compacted), 2)
+            self.assertIn("compact summary", compacted[0]["content"])
+            self.assertEqual(compacted[1], {"role": "assistant", "content": "all clear"})
+            # Queued trigger flushes cleanly over the compacted stream
+            agent._queue_trigger({"role": "user", "content": "<system-message>[trigger primary] next</system-message>"})
+            agent._flush_trigger_over_idle()
+            after_flush = [json.loads(l) for l in stream.read_text().splitlines()]
+            self.assertIn("[trigger primary] next", after_flush[-1]["content"])
+            # Under budget -> no-op
             self.assertFalse(agent._maybe_compact_subconscious())
 
     def test_bounded_subc_tools_prune_nudge_escalate_propose(self):
