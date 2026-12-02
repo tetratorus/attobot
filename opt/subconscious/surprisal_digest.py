@@ -408,13 +408,12 @@ ACTION_KINDS = ("nudge", "prune", "escalate", "proposal")
 ERROR_SIGNALS = ("repeated_tool_errors", "trigger_cmd_error", "stale_escalation")
 UNBOUNDED_SIGNALS = ("high_stakes_action",)
 # Credit assignment: an action settles only the signals it answers; escalate and proposal answer any.
+# A stake-tagged NUDGE answers any outward or high-stakes signal: the tag names the stake, not the signal.
+_STAKES = ("outward_reply", "outward_attachment", "outward_smalltalk", "file_deliverable", "peer_mail", "high_stakes_action")
 ANSWERS = {
     "prune": ("context_rot", "context_stash", "tool_output_clip", "memory_near_limit"),
     "loop_break": ("tool_loop", "repeated_tool_errors", "trigger_cmd_error"),
-    "external_output": ("outward_reply", "outward_attachment", "outward_smalltalk", "file_deliverable", "peer_mail"),
-    "security": ("high_stakes_action",),
-    "irreversible": ("high_stakes_action",),
-    "money_runway": ("high_stakes_action",),
+    **{m: _STAKES for m in ("external_output", "security", "irreversible", "money_runway")},
 }
 
 
