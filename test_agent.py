@@ -902,6 +902,10 @@ time.sleep(60)
         ]
         _, inbound_idle = agent._find_inbound_user(idle_nudge)
         self.assertIn("[trigger subconscious-break]", inbound_idle["content"])
+        self.assertFalse(agent._is_loop_break_msg({
+            "role": "user",
+            "content": "<system-message>[trigger subconscious-fix] [external_output] fix typo\nEvidence: quoted [loop_break]</system-message>",
+        }))
         self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
 
 

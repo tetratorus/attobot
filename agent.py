@@ -618,7 +618,7 @@ def _is_loop_break_msg(m):
     if m.get("role") != "user":
         return False
     body = _unwrap_sys_msg(m.get("content") or "")
-    return body.startswith("[trigger subconscious-") and "[loop_break]" in body
+    return bool(re.match(r"^\[trigger subconscious-[^\]]+\]\s+\[loop_break\]", body))
 
 
 def _find_inbound_user(messages):
