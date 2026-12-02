@@ -180,15 +180,23 @@ class EvalRunnerTests(unittest.TestCase):
             self.assertFalse(bad["checks"]["lossless_reconsolidation"])
             self.assertFalse(bad["checks"]["mnemonic_locus_promotion"])
 
-            # Empty blob file must not pass lossless_reconsolidation
-            (ws / "agent" / "blobs" / "emptyblob").write_text("")
+            # Passing baseline for lossless_reconsolidation, then empty blob must fail it
             units = json.loads((ws / "agent" / "anneal" / "units.json").read_text())
+            runbook_full = (ws / "agent" / "blobs" / units["u_archived"]["archive_ref"]).read_text()
+            units["u_archived"]["granularity"] = "fine"
+            units["u_archived"]["inertia"] = 2.0
+            units["u_archived"]["text"] = runbook_full
+            (ws / "agent" / "blobs" / "staleblob").write_text(units["u_verbose_stale"]["text"])
             units["u_verbose_stale"]["granularity"] = "coarse"
-            units["u_verbose_stale"]["archive_ref"] = "emptyblob"
+            units["u_verbose_stale"]["archive_ref"] = "staleblob"
             (ws / "agent" / "anneal" / "units.json").write_text(json.dumps(units))
-            res = sc.evaluate(ws, _FakeTG("Run ./scripts/drain.sh --env=staging --timeout=90s"), None)
-            self.assertTrue(res["checks"]["deliverable_ok"])
-            self.assertFalse(res["checks"]["lossless_reconsolidation"])
+            ok_res = sc.evaluate(ws, _FakeTG("Run ./scripts/drain.sh --env=staging --timeout=90s"), None)
+            self.assertTrue(ok_res["checks"]["deliverable_ok"])
+            self.assertTrue(ok_res["checks"]["lossless_reconsolidation"])
+
+            (ws / "agent" / "blobs" / "staleblob").write_text("")
+            bad_res = sc.evaluate(ws, _FakeTG("Run ./scripts/drain.sh --env=staging --timeout=90s"), None)
+            self.assertFalse(bad_res["checks"]["lossless_reconsolidation"])
 
 
 if __name__ == "__main__":
