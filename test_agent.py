@@ -925,6 +925,16 @@ class SingleWriterFenceTests(unittest.TestCase):
         self.assertIn(f"rm {ledger}", (self.root / "runbook.md").read_text())
         self.assertEqual((self.primary / "x.txt").read_text(), "x")
 
+    def test_propose_writes_into_the_running_primary_whatever_its_name(self):
+        bot = self.root / "mybot"
+        bot.mkdir()
+        propose = self.agent._load_module("propose_custom_primary_test", pathlib.Path(__file__).resolve().parent / "opt" / "tools" / "propose.py")
+        with self._as(bot):
+            out = propose.run({"locus": "guidance", "op": "add", "target": "t", "diff": "d", "rationale": "r", "regime": "D"})
+        self.assertTrue(out.startswith("created"), out)
+        self.assertEqual(len(list((bot / "anneal" / "proposals").glob("*.json"))), 1)
+        self.assertEqual(list((self.primary / "anneal" / "proposals").iterdir()), [])
+
     def test_managed_memory_and_anneal_state_reject_direct_writes(self):
         anneal_dir = self.primary / "anneal"
         for name, managed in (("ledger.json", {"unit:a": {"state": "act", "I": 0.0, "x": 0.0, "text": "old"}}), ("units.json", {"a": {"text": "old"}})):

@@ -54,7 +54,7 @@ def run(args):
     now = time.time()
     digest = hashlib.sha256(f"{now}:{locus}:{op}:{target}:{diff}:{os.urandom(4).hex()}".encode()).hexdigest()[:8]
     prop_id = f"{int(now)}-{digest}"
-    primary = pathlib.Path(agent.CFG.get("primary_dir", pathlib.Path(agent.AGENT_DIR).resolve().parent / "agent"))
+    primary = agent._primary_dir()
     pdir = primary / "anneal" / "proposals"
     pdir.mkdir(parents=True, exist_ok=True)
     payload = {
