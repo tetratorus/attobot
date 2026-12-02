@@ -910,11 +910,15 @@ class SingleWriterFenceTests(unittest.TestCase):
         bak.mkdir(parents=True)
         (bak / "ledger.json").write_text('{"stale": 1}')
         (self.root / "x.txt").write_text("x")
+        (self.root / "l2").symlink_to(self.primary / "anneal" / "proposals")
         with self._as(self.primary):
             for cmd in (
                 f"cp -r {bak} {self.primary}/",
                 f"mv {bak} {self.primary}",
                 f"cp -t {self.primary}/anneal {self.root}/x.txt",
+                f"ln -s {self.primary}/anneal/proposals {self.root}/l; echo x > {self.root}/l/../ledger.json",
+                f"cp -al {self.primary}/anneal {self.root}/hl",
+                f"echo x > {self.root}/l2/../ledger.json",
                 f"cp -r -T {self.root}/bak {self.primary}",
                 f"cd {self.root}/bak && cp --parents anneal/ledger.json {self.primary}/",
                 f"sed --in-place=.bak s/live/x/ {ledger}",
