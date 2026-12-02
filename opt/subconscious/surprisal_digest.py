@@ -442,13 +442,13 @@ def _watcher_state(subc_dir):
     return _assistant_count(rows), idle
 
 
-def _settle(law, ledger, key, op, present, errors_now, active, events, turns_now, primary_turns_now):
+def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now):
     sig = key.split(":", 1)[1]
     if op["arm"] == "act":
         acted = any(e.get("kind") in ACTION_KINDS and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
         if not acted:
             return law.ledger_settle(ledger, key, 0.0)
-        if not active:
+        if not grew:
             return None
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
         governed = int(op.get("primary_turns", 0)) + primary_turns_now
@@ -550,7 +550,7 @@ def compute_digest(
     errors_now = bool(present & set(ERROR_SIGNALS))
     settled = []
     for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows) or grew, events, watcher_turns, primary_turns)
+        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns)
         if res is not None:
             settled.append((key, res))
 
