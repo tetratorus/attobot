@@ -7,7 +7,7 @@ import pathlib
 NAME = "PRUNE"
 DESCRIPTION = (
     "Collapse a 1-indexed line range [start, end] of the primary's messages.jsonl into a single "
-    "stashed pointer with a verified summary. The original lines are archived to a blob; the primary "
+    "stashed pointer with a sanitized summary. The original lines are archived to a blob; the primary "
     "can READ_FILE the blob to recover them. Use this to heal context rot — repetitive, stale, or "
     "toxic stretches bloating active context."
 )
