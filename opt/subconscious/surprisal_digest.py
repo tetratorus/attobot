@@ -458,18 +458,33 @@ def _watcher_state(subc_dir):
     return _assistant_count(rows), idle
 
 
-def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None):
+def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None, flying=(), stashed=None):
     sig = key.split(":", 1)[1]
-    anchored = sig in OWNER_ANCHORED
+    anchored, pressure = sig in OWNER_ANCHORED, sig in ANSWERS["prune"]
+
+    def pending():  # unscored: the governed work keeps accruing until the outcome is in
+        op["primary_turns"] = int(op.get("primary_turns", 0)) + primary_turns_now
+
     if op["arm"] == "act":
-        acted = any(e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
-        if not acted:
+        acts = [e for e in events if e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0))]
+        op["acted"] = sorted(set(op.get("acted", ())) | {e.get("name") or ("subconscious-stash" if e.get("kind") == "prune" else "") for e in acts})
+        if not op["acted"]:  # remembered: the act's event may leave the event window before its outcome is in
             return law.settle(ledger, key, 0.0)
-        if (verdict is None) if anchored else not grew:
-            return None
+        flown = bool(set(op["acted"]) & set(flying))
+        if (verdict is None) if anchored else (flown or not grew):
+            return pending()  # the owner's verdict is the outcome; else an act still on its way, or a primary that has not moved, is no evidence
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
         governed = int(op.get("primary_turns", 0)) + primary_turns_now
         cost = spent / float(spent + governed) if spent + governed else 0.0
+        if pressure:  # condensing removes its own signature: it pays only by relief that lasts with nothing looked up again
+            mine = {h for h, t in (stashed or {}).items() if t >= float(op.get("ts", 0))}
+            looked = any(e.get("kind") == "blob_lookup" and e.get("hash") in mine for e in events)
+            if looked or (sig in present and not op.get("relieved")):
+                return law.settle(ledger, key, 0.0)
+            if sig not in present:
+                op["relieved"] = True
+                return pending()
+            return law.settle(ledger, key, 1.0 - cost)
         paid = verdict == "confirmed" if anchored else sig not in present
         return law.settle(ledger, key, 1.0 - cost if paid else 0.0)
     if anchored:
@@ -565,11 +580,15 @@ def compute_digest(
     primary_turns = _assistant_count(rows)
     errors_now = bool(present & set(ERROR_SIGNALS))
     verdict = law.owner_verdict(rows)
+    flying = law.in_flight(primary)
+    blobs = primary / "blobs"  # stashes still marked in the transcript, by when they were made
+    marked = set(re.findall(r"lines stashed to \[stash ([0-9a-f]+)\]", msg_path.read_text(errors="replace"))) if msg_path.exists() else set()
+    stashed = {h: (blobs / h).stat().st_mtime for h in marked if (blobs / h).is_file()}
     settled, woke = [], []
     ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns}
     with law.ledger(primary) as ledger:
         for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns, verdict)
+            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns, verdict, flying, stashed)
             if res is not None:
                 settled.append((key, res))
             elif key[5:] in OWNER_ANCHORED and key[5:] in present:

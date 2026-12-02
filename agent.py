@@ -489,12 +489,13 @@ def _sanitize_summary(text):
         pass
     return cleaned
 
-def stash_messages(args):
+def stash_messages(args, skip=None):  # skip: the row of the directive being run, which leaves in this rewrite unarchived
     path = args.get("path") or f"{AGENT_DIR}/messages.jsonl"
-
     with _message_file(path) as f:
         lines = f.read().splitlines()
     n = len(lines)
+    at = lines.index(skip) if skip in lines else None
+    keep = lambda rows, i0: [r for i, r in enumerate(rows, i0) if i != at]
 
     if "start" in args and "end" in args:
         s, e = int(args["start"]) - 1, int(args["end"])
@@ -510,7 +511,8 @@ def stash_messages(args):
     if s >= e:
         return "nothing safe to stash"
 
-    target = "\n".join(lines[s:e])
+    rows = keep(lines[s:e], s)
+    target = "\n".join(rows)
     try:
         response = llm(
             [{"role": "user", "content": "Summarize this conversation segment in 1 paragraph. Be terse, factual. Plain text only; do not emit tool calls or XML/JSON markup.\n\n" + target}],
@@ -523,7 +525,7 @@ def stash_messages(args):
         life(f"[stash summary failed] {exc}")
         summary = "(summary unavailable)"
     marker = stash(target)
-    count = e - s
+    count = len(rows)
     placeholder = json.dumps({"role": "user", "content": f"<system-message>\n{count} lines stashed to {marker}. \nsummary: {summary}</system-message>"})
     if len(placeholder) >= len(target):
         placeholder = json.dumps({"role": "user", "content": f"<system-message>{count} lines stashed to {marker}</system-message>"})
@@ -534,7 +536,7 @@ def stash_messages(args):
         current = f.read().splitlines()
         if current[:n] != lines:
             return "stash failed because target range no longer in file (file was modified)"
-        _rewrite_messages(f, "\n".join(current[:s] + [placeholder] + current[e:]) + "\n")
+        _rewrite_messages(f, "\n".join(keep(current[:s], 0) + [placeholder] + keep(current[e:], e)) + "\n")
     return f"{count} lines stashed to {marker}"
 
 TOOLS = [
@@ -852,17 +854,23 @@ def _stash_directive_arg(content):
 def _exec_stash_directive(arg):
     path = f"{AGENT_DIR}/messages.jsonl"
     with _message_file(path) as f:
-        msgs = [json.loads(ln) for ln in f.read().splitlines()]
-        kept = [m for m in msgs if not (m.get("role") == "user" and _stash_directive_arg(m.get("content") or "") is not None)]
-        _rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in kept))
-        n = len(kept)
+        lines = f.read().splitlines()
+    n = len(lines)
+    row = next((ln for ln in lines if _msg(ln).get("role") == "user" and _stash_directive_arg(_msg(ln).get("content") or "") is not None), None)
     p = arg.split() if arg else []
-    if arg == "all" and n > 1:
-        stash_messages({"start": 1, "end": n})
-    elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-        stash_messages({"start": int(p[0]), "end": int(p[1])})
-    else:
-        stash_messages({})
+    try:  # the directive leaves in its stash's own rewrite: in flight until then, never replayed after
+        if arg == "all" and n > 1:
+            stash_messages({"start": 1, "end": n}, skip=row)
+        elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
+            stash_messages({"start": int(p[0]), "end": int(p[1])}, skip=row)
+        else:
+            stash_messages({}, skip=row)
+    finally:  # a stash that did not land drops its own directive, and only it
+        with _message_file(path) as f:
+            current = f.read().splitlines()
+            if row is not None and current[:n] == lines:
+                at = lines.index(row)
+                _rewrite_messages(f, "".join(ln + "\n" for ln in current[:at] + current[at + 1:]))
     life(f"[stash directive] {arg or 'default'}")
 
 # ---------- main loop ----------
