@@ -2,8 +2,8 @@
 """Deterministic surprisal sensor and compact digest for the subconscious wake loop.
 
 Reads deltas from primary's messages.jsonl, LIFE.md, and anneal/events.jsonl.
-Prints nothing and exits 0 when quiet; outputs a compact structured digest when
-surprisal exceeds the adaptive threshold.
+Prints nothing and exits 0 when quiet; outputs a compact structured digest when a
+detected signal's wake element (opt/anneal.py) is in its act state.
 """
 import argparse
 import importlib.util
