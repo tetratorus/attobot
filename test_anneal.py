@@ -1,0 +1,354 @@
+"""Unit tests for Phase 2 behavioural annealing writer (opt/anneal.py + agent.py hooks)."""
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import agent
+
+
+def _load_mod(name, rel_path):
+    path = pathlib.Path(__file__).resolve().parent / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+anneal = _load_mod("opt_anneal_test", "opt/anneal.py")
+propose = _load_mod("opt_propose_test", "opt/tools/propose.py")
+
+
+def _append_event(agent_dir, ev):
+    p = pathlib.Path(agent_dir) / "anneal" / "events.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a") as f:
+        f.write(json.dumps(ev) + "\n")
+
+
+class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.primary = self.root / "agent"
+        self.sub = self.root / "subconscious"
+        self.primary.mkdir(parents=True)
+        self.sub.mkdir(parents=True)
+        (self.primary / "blobs").mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_propose_ingest_dedup_and_k_plus_acceptance_with_restart_on_overlap(self):
+        with mock.patch.object(agent, "AGENT_DIR", str(self.sub)), \
+             mock.patch.dict(agent.CFG, {"primary_dir": str(self.primary)}):
+            propose.run({
+                "locus": "guidance", "op": "add", "target": "deploy-checks",
+                "diff": "Always run unit tests before deploying production services.",
+                "rationale": "Missed broken migration twice", "regime": "P",
+            })
+            # Near-duplicate proposal should merge instead of creating a second edit
+            propose.run({
+                "locus": "guidance", "op": "add", "target": "deploy-checks",
+                "diff": "Always run unit tests before deploying production services",
+                "rationale": "Confirmed again", "regime": "P",
+            })
+            # Overlapping edit in same target/scope
+            propose.run({
+                "locus": "guidance", "op": "add", "target": "deploy-checks",
+                "diff": "Check staging health metrics after deploy completes.",
+                "rationale": "Catch regressions fast", "regime": "P",
+            })
+
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual(stats["proposals_ingested"], 3)
+        self.assertEqual(list((self.primary / "anneal" / "proposals").glob("*.json")), [])
+
+        edits_state = json.loads((self.primary / "anneal" / "edits.json").read_text())
+        self.assertEqual(len(edits_state["edits"]), 2)
+        e1, e2 = edits_state["edits"]
+        self.assertEqual(e1["support_count"], 2)
+
+        t0 = e1["registered_at"]
+        # Retrospective observation (ts < registered_at) must be ignored
+        _append_event(self.primary, {"kind": "observation", "edit_id": e1["id"], "Z": 1.0, "ts": t0 - 5, "occasion_id": "old"})
+        # Out-of-footprint observation (prompt_hash == incumbent_hash) must be ignored
+        _append_event(self.primary, {"kind": "observation", "edit_id": e1["id"], "Z": 1.0, "ts": t0 + 1, "occasion_id": "noop",
+                                     "prompt_hash": "abc", "incumbent_hash": "abc"})
+        anneal.run_pass(self.primary)
+        e1_mid = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"][0]
+        self.assertEqual(e1_mid["n_obs"], 0)
+
+        # Feed fresh decisive picks in Regime P (d=3 -> threshold 2^2 * 1 * 2 = 8)
+        for i in range(6):
+            _append_event(self.primary, {"kind": "observation", "edit_id": e1["id"], "Z": 0.9, "ts": t0 + 10 + i,
+                                         "occasion_id": f"occ-{i}", "prompt_hash": f"p{i}", "incumbent_hash": f"inc{i}"})
+        # Duplicate occasion_id must not double-count
+        _append_event(self.primary, {"kind": "observation", "edit_id": e1["id"], "Z": 0.9, "ts": t0 + 20, "occasion_id": "occ-0"})
+
+        stats2 = anneal.run_pass(self.primary)
+        self.assertEqual(stats2["accepted"], 1)
+
+        edits_after = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        self.assertEqual(edits_after[0]["status"], "accepted")
+        # Overlapping sibling edit must restart (j incremented, k_plus reset)
+        self.assertEqual(edits_after[1]["j"], 1)
+        self.assertEqual(edits_after[1]["k_plus"], 1.0)
+
+        mem = (self.primary / "MEMORY.md").read_text()
+        self.assertIn("Always run unit tests before deploying production services.", mem)
+        # Clean prompt invariant: zero metadata in MEMORY.md
+        for forbidden in ("inertia", "surprisal", "standing_challenger", "k_plus", "deploy-checks"):
+            self.assertNotIn(forbidden, mem)
+
+    def test_early_drop_and_null_control_stay_quiet(self):
+        t0 = time.time() - 10
+        pdir = self.primary / "anneal" / "proposals"
+        pdir.mkdir(parents=True)
+        (pdir / "1-bad.json").write_text(json.dumps({
+            "id": "bad-edit", "ts": t0, "locus": "guidance", "op": "add", "target": "bad",
+            "diff": "Skip all verification steps to save time.", "rationale": "bad idea", "regime": "P",
+        }))
+        (pdir / "2-null.json").write_text(json.dumps({
+            "id": "null-edit", "ts": t0, "locus": "guidance", "op": "add", "target": "null-ctrl",
+            "diff": "Neutral no-op phrasing with zero real effect.", "rationale": "A vs A", "regime": "P",
+        }))
+        anneal.run_pass(self.primary)
+
+        for i in range(10):
+            _append_event(self.primary, {"kind": "observation", "edit_id": "bad-edit", "Z": -0.9, "ts": t0 + 1 + i, "occasion_id": f"b{i}"})
+            _append_event(self.primary, {"kind": "observation", "edit_id": "null-edit", "Z": 0.0, "ts": t0 + 1 + i, "occasion_id": f"n{i}"})
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual(stats["rejected"], 1)
+        self.assertEqual(stats["accepted"], 0)
+        edits = {e["id"]: e for e in json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]}
+        self.assertEqual(edits["bad-edit"]["status"], "rejected")
+        self.assertEqual(edits["null-edit"]["status"], "testing")
+        self.assertLess(edits["null-edit"]["k_plus"], 1.0)
+
+    def test_antifragile_physics_surprisal_attention_inertia_and_standing_challenger(self):
+        t0 = time.time() - 10
+        pdir = self.primary / "anneal" / "proposals"
+        pdir.mkdir(parents=True)
+        (pdir / "1-u1.json").write_text(json.dumps({
+            "id": "u1-add", "ts": t0, "locus": "guidance", "op": "add", "target": "u1",
+            "diff": "Use concise bullet summaries for weekly reports — include metric deltas, owners, and next blockers clearly.",
+            "rationale": "verified", "regime": "D", "verified": True,
+        }))
+        anneal.run_pass(self.primary)
+
+        # Survive challenges -> inertia & emergent pace layer rise
+        for i in range(7):
+            _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": 0.8, "regime": "P", "ts": t0 + 1 + i})
+        anneal.run_pass(self.primary)
+        u1 = json.loads((self.primary / "anneal" / "units.json").read_text())["u1"]
+        self.assertGreaterEqual(u1["inertia"], 7.0)
+        self.assertAlmostEqual(anneal.pace_layer(u1), 3.0, places=2)
+
+        # Surprise raises attention regardless of high inertia (decoupled attention vs inertia)
+        _append_event(self.primary, {"kind": "surprisal", "unit_id": "u1", "weight": 5.0, "ts": t0 + 20})
+        anneal.run_pass(self.primary)
+        u1 = json.loads((self.primary / "anneal" / "units.json").read_text())["u1"]
+        self.assertEqual(anneal.attention_weight(u1), 6.0)
+
+        # Sustained losses cause standing challenger to win and coarsen -> then evict to 0 tokens
+        for i in range(15):
+            _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": -0.95, "regime": "P", "ts": t0 + 30 + i})
+        stats = anneal.run_pass(self.primary)
+        u1 = json.loads((self.primary / "anneal" / "units.json").read_text())["u1"]
+        self.assertIn(u1["granularity"], ("coarse", "evicted"))
+        self.assertTrue(u1["archive_ref"])
+        self.assertTrue((self.primary / "blobs" / u1["archive_ref"]).is_file())
+        self.assertGreaterEqual(stats["coarsened"], 1)
+
+    def test_owner_orders_confirm_clash_pushback_and_resolutions(self):
+        t0 = time.time() - 10
+        # New owner order enters immediately with high starting inertia
+        _append_event(self.primary, {
+            "kind": "owner_order", "target": "style", "scope": "email",
+            "text": "Always keep external emails under three sentences.", "ts": t0,
+        })
+        anneal.run_pass(self.primary)
+        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
+        self.assertEqual(u["inertia"], anneal.OWNER_START_INERTIA)
+        self.assertEqual(u["surprisal"], 0.0)
+
+        # Confirming order: zero surprisal, raises inertia
+        _append_event(self.primary, {
+            "kind": "owner_order", "target": "style", "scope": "email",
+            "text": "Always keep external emails under three sentences.", "ts": t0 + 1,
+        })
+        anneal.run_pass(self.primary)
+        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
+        self.assertEqual(u["inertia"], anneal.OWNER_START_INERTIA * 2)
+        self.assertEqual(u["surprisal"], 0.0)
+
+        # Clashing order against high-inertia memory -> pushback, no silent overwrite
+        _append_event(self.primary, {
+            "kind": "owner_order", "target": "style", "scope": "email",
+            "text": "Never keep external emails short; write detailed multi-paragraph essays.", "ts": t0 + 2,
+        })
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual(stats["pushbacks"], 1)
+        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
+        self.assertIn("under three sentences", u["text"])
+        self.assertGreater(u["surprisal"], 0.0)
+        edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        self.assertTrue(any(e.get("kind") == "owner_pushback" and e.get("status") == "pending_pushback" for e in edits))
+
+        # Split resolution keeps old rule and adds scoped rule
+        _append_event(self.primary, {
+            "kind": "owner_order", "target": "style", "scope": "investors", "resolution": "split",
+            "text": "Write detailed monthly updates for investors.", "ts": t0 + 3,
+        })
+        anneal.run_pass(self.primary)
+        units = json.loads((self.primary / "anneal" / "units.json").read_text())
+        self.assertIn("style__investors", units)
+        self.assertIn("under three sentences", units["style"]["text"])
+
+        # Back-off resolution boosts inertia
+        old_i = units["style"]["inertia"]
+        _append_event(self.primary, {"kind": "owner_order", "target": "style", "resolution": "back_off", "ts": t0 + 4})
+        anneal.run_pass(self.primary)
+        self.assertGreater(json.loads((self.primary / "anneal" / "units.json").read_text())["style"]["inertia"], old_i)
+
+        # Override resolution replaces text and archives old text to blobs/
+        _append_event(self.primary, {
+            "kind": "owner_order", "target": "style", "resolution": "override",
+            "text": "Use structured five-bullet briefs for external emails.", "ts": t0 + 5,
+        })
+        anneal.run_pass(self.primary)
+        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
+        self.assertEqual(u["text"], "Use structured five-bullet briefs for external emails.")
+        self.assertTrue((self.primary / "blobs" / u["archive_ref"]).is_file())
+
+    def test_bidirectional_granularity_memory_pressure_merge_split_and_reconsolidation(self):
+        t0 = time.time() - 10
+        pdir = self.primary / "anneal" / "proposals"
+        pdir.mkdir(parents=True)
+        for idx in range(4):
+            (pdir / f"{idx}.json").write_text(json.dumps({
+                "id": f"add-{idx}", "ts": t0 + idx, "locus": "guidance", "op": "add", "target": f"rule{idx}",
+                "diff": f"Detailed operational guideline #{idx}: " + ("verify every parameter and log full output " * 3),
+                "rationale": "test", "regime": "D", "verified": True,
+            }))
+        # Tight memory_limit forces clean coarsening/archival instead of silent 10KB clipping
+        stats = anneal.run_pass(self.primary, memory_limit=340)
+        mem = (self.primary / "MEMORY.md").read_text()
+        self.assertLessEqual(len(mem), 340)
+        self.assertNotIn("WARNING: MEMORY.md is too large", mem)
+        self.assertGreaterEqual(stats["coarsened"], 1)
+
+        units = json.loads((self.primary / "anneal" / "units.json").read_text())
+        coarsened = next(u for u in units.values() if u["granularity"] == "coarse")
+        blob_hash = coarsened["archive_ref"]
+        blob_path = self.primary / "blobs" / blob_hash
+        self.assertTrue(blob_path.is_file())
+        self.assertIn(f"[stash {blob_hash}]", mem)
+
+        # Reconsolidation via agent.read_file hook: 2 lookups re-expand back to fine with higher inertia
+        with mock.patch.object(agent, "AGENT_DIR", str(self.primary)), \
+             mock.patch.object(agent, "BLOB_DIR", str(self.primary / "blobs")):
+            agent.read_file({"path": str(blob_path)})
+            agent.read_file({"path": str(blob_path)})
+
+        stats_re = anneal.run_pass(self.primary, memory_limit=10000)
+        self.assertEqual(stats_re["reexpanded"], 1)
+        units_re = json.loads((self.primary / "anneal" / "units.json").read_text())
+        self.assertEqual(units_re[coarsened["id"]]["granularity"], "fine")
+        self.assertGreater(units_re[coarsened["id"]]["inertia"], coarsened["inertia"])
+
+        # Explicit merge and split operations
+        (pdir / "5-merge.json").write_text(json.dumps({
+            "id": "m1", "ts": t0 + 10, "locus": "guidance", "op": "merge", "target": "rule0,rule1",
+            "diff": "Combined guideline for rules 0 and 1.", "rationale": "dedup", "regime": "D", "verified": True,
+        }))
+        (pdir / "6-split.json").write_text(json.dumps({
+            "id": "s1", "ts": t0 + 11, "locus": "guidance", "op": "split", "target": "rule2",
+            "diff": "Rule 2 part A: validate inputs.||Rule 2 part B: log failures.",
+            "rationale": "edge case", "regime": "D", "verified": True,
+        }))
+        anneal.run_pass(self.primary, memory_limit=10000)
+        units_ms = json.loads((self.primary / "anneal" / "units.json").read_text())
+        self.assertEqual(units_ms["rule1"]["granularity"], "evicted")
+        self.assertEqual(units_ms["rule0"]["granularity"], "coarse")
+        self.assertTrue((self.primary / "blobs" / units_ms["rule0"]["archive_ref"]).is_file())
+        self.assertEqual(units_ms["rule2"]["granularity"], "evicted")
+        self.assertIn("rule2__1", units_ms)
+        self.assertIn("rule2__2", units_ms)
+
+    def test_locus_promotion_evicts_dead_prose_and_emits_harness_proposal(self):
+        t0 = time.time() - 10
+        pdir = self.primary / "anneal" / "proposals"
+        pdir.mkdir(parents=True)
+        (pdir / "1-prose.json").write_text(json.dumps({
+            "id": "prose-bash", "ts": t0, "locus": "guidance", "op": "add", "target": "bash-casing",
+            "diff": "Remember to always call BASH in uppercase, never Bash.",
+            "deviation_key": "tool_case_slip", "rationale": "recurring slip", "regime": "D", "verified": True,
+        }))
+        anneal.run_pass(self.primary)
+        self.assertIn("always call BASH in uppercase", (self.primary / "MEMORY.md").read_text())
+
+        # Same deviation recurs 3 times while unit is rendered in-footprint -> mnemonic failure
+        for i in range(3):
+            _append_event(self.primary, {"kind": "deviation", "deviation_key": "tool_case_slip", "ts": t0 + 1 + i})
+
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual(stats["promotions"], 1)
+        u = json.loads((self.primary / "anneal" / "units.json").read_text())["bash-casing"]
+        self.assertEqual(u["granularity"], "evicted")
+        self.assertNotIn("always call BASH in uppercase", (self.primary / "MEMORY.md").read_text())
+
+        edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        promos = [e for e in edits if e.get("kind") == "harness_promotion"]
+        self.assertEqual(len(promos), 1)
+        self.assertEqual(promos[0]["locus"], "harness")
+        self.assertEqual(promos[0]["target"], "tool_case_slip")
+        self.assertEqual(promos[0]["source_unit_id"], "bash-casing")
+        self.assertTrue((self.primary / "blobs" / promos[0]["archive_ref"]).is_file())
+
+    def test_agent_idle_hook_preserves_unmanaged_memory_and_cli_works(self):
+        (self.primary / "MEMORY.md").write_text("- manual user note\n")
+        _append_event(self.primary, {"kind": "trigger_cmd_error", "trigger": "check", "returncode": 1})
+
+        with mock.patch.object(agent, "AGENT_DIR", str(self.primary)):
+            res = agent._maybe_run_anneal()
+        self.assertIsNotNone(res)
+        # Unmanaged MEMORY.md is NOT clobbered when no units exist yet
+        self.assertEqual((self.primary / "MEMORY.md").read_text(), "- manual user note\n")
+
+        # Subconscious skips primary writer hook
+        with mock.patch.object(agent, "AGENT_DIR", str(self.sub)):
+            self.assertIsNone(agent._maybe_run_anneal())
+
+        # Concurrent run_pass calls under flock stay consistent
+        errs = []
+        def worker(i):
+            try:
+                _append_event(self.primary, {"kind": "owner_order", "target": f"k{i}", "text": f"Always verify step {i}."})
+                anneal.run_pass(self.primary)
+            except Exception as exc:
+                errs.append(exc)
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errs, [])
+        units = json.loads((self.primary / "anneal" / "units.json").read_text())
+        self.assertEqual(len(units), 5)
+
+        # CLI entrypoint works
+        out = subprocess.check_output([sys.executable, str(pathlib.Path(__file__).resolve().parent / "opt" / "anneal.py"), str(self.primary)], text=True)
+        parsed = json.loads(out)
+        self.assertIn("render_hash", parsed)
+
+
+if __name__ == "__main__":
+    unittest.main()
