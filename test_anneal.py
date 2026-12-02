@@ -764,5 +764,33 @@ class SurprisalInertiaCrackTests(unittest.TestCase):
         # a candidate floored at 0 instead would bank its losses and retry against a bar growing only as log2(1 + I):
         # at b = 8 these equiprobable null scores then pass about 0.52% of candidates, above 2^-8 = 0.39%
 
+class SingleWriterFenceAnnealTests(unittest.TestCase):
+    def test_the_annealing_pass_stays_the_one_writer_while_tool_writes_are_fenced(self):
+        with tempfile.TemporaryDirectory() as d:
+            primary = pathlib.Path(d).resolve() / "agent"
+            (primary / "anneal" / "proposals").mkdir(parents=True)
+            (primary / "MEMORY.md").write_text("- manual user note\n")
+            prop = {"locus": "guidance", "op": "add", "target": "audit_log_rule", "diff": "Write audit summaries to audit.txt before replying.",
+                    "rationale": "verified", "regime": "D", "verified": True}
+            (primary / "anneal" / "proposals" / "p.json").write_text(json.dumps(prop))  # the harness's own fixture, not a tool call
+            with mock.patch.object(agent, "AGENT_DIR", str(primary)):
+                self.assertTrue(agent.write_file({"path": str(primary / "anneal" / "proposals" / "q.json"), "content": json.dumps(prop)}).startswith("error:"))
+                self.assertTrue(agent.write_file({"path": str(primary / "MEMORY.md"), "content": "- still unmanaged\n"}).startswith("wrote"))
+                anneal.run_pass(primary)
+                mem = (primary / "MEMORY.md").read_text()
+                self.assertIn("audit.txt", mem)
+                self.assertIn("still unmanaged", mem)
+                for path in ("MEMORY.md", "anneal/ledger.json", "anneal/edits.json", "anneal/units.json"):
+                    before = (primary / path).read_text()
+                    self.assertTrue(agent.write_file({"path": str(primary / path), "content": "x"}).startswith("error:"))
+                    self.assertTrue(agent.edit_file({"path": str(primary / path), "old": before[:3], "new": "x"}).startswith("error:"))
+                    self.assertEqual((primary / path).read_text(), before)
+                out = subprocess.check_output([sys.executable, str(pathlib.Path(__file__).resolve().parent / "opt" / "anneal.py"), str(primary)], text=True)
+                self.assertIn("render_hash", json.loads(out))
+            edits = json.loads((primary / "anneal" / "edits.json").read_text())["edits"]
+            self.assertTrue(any(e["target"] == "audit_log_rule" and e["status"] == "accepted" for e in edits))
+            self.assertEqual((primary / "MEMORY.md").read_text(), mem)
+
+
 if __name__ == "__main__":
     unittest.main()

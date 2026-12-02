@@ -113,6 +113,7 @@ The agent sees its own harness. The source is memoized at first read — modify 
 ## Memory pressure
 
 - Memory is two-tier: `MEMORY.md` is an always-in-context index (one pointer line per memory), bodies live in `agent/memory/` and are read on demand. `MEMORY.md > MEMORY_LIMIT` (10000) → middle is elided with a warning telling the agent to move detail into `agent/memory/` files.
+- Single-writer fences: once `opt/anneal.py` manages `MEMORY.md` (its ledger holds units), `WRITE_FILE`, `EDIT_FILE` and common `BASH` writers (redirects, `rm`, `mv`, `cp`, `tee`, `sed -i`, ...) reject direct writes to it, and to `agent/anneal/*` always, pointing the agent to `PROPOSE`, the only writer of `agent/anneal/proposals/` (a hand-written proposal could self-certify with `verified: true`). The subconscious is also fenced off the primary's `MEMORY.md` and its own `triggers/`. An unmanaged `MEMORY.md` stays freely writable.
 - System prompt + life-tail + serialized messages, divided by 4 chars/token, > `context_tokens * 0.8` → `stash_messages` runs automatically; the middle half of `messages.jsonl` goes to a blob, replaced by a single `<system-message>`-wrapped user message holding `[stash <hash>]` plus an LLM summary (ranges snap past tool messages so tool-call blocks stay intact). The agent can `READ_FILE agent/blobs/<hash>` to recover.
 - A user message whose content is `STASH_MESSAGE: <start> <end>` or `STASH_MESSAGE: all` (bare, or right after a `[trigger …]` prefix) is a **stash directive**: the loop intercepts it before calling the LLM, removes the directive line, stashes the range, and owes the agent a re-orientation turn. This is what the subconscious's `PRUNE` rides.
 
@@ -160,7 +161,7 @@ It wakes via its pre-seeded `primary.json` trigger — a periodic `cmd` trigger 
 - `ESCALATE(name, message, evidence)` — alert writing `agent/triggers/escalate-<name>.json`, which mirrors to the operator's Telegram. Each kind is an `escalate:<kind>` element in the same ledger (no cooldown): the owner answering settles it as a win, an ignored or rejected escalation as a loss, and kinds the owner stops answering are held. A held kind still sends one alert per `2 (1 + I)` held ones, so the owner can answer it again; chatter after a held alert is no evidence.
 - `PROPOSE(locus, op, target, diff, rationale, regime)` — drops a structured Guidance or Harness annealing proposal into `agent/anneal/proposals/<id>.json` without mutating the primary's memory or harness directly.
 
-All four act through the filesystem bus — the subconscious never writes the primary's `messages.jsonl` or `MEMORY.md` directly.
+All four act through the filesystem bus — the subconscious never writes the primary's `messages.jsonl` or `MEMORY.md` directly (its tool writes to `MEMORY.md`, `agent/anneal/*` outside proposals, and its own `triggers/` are mechanically rejected).
 
 ## Run
 

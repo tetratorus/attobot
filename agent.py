@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Minimal agent."""
-import base64, contextlib, fcntl, hashlib, importlib.util, json, mimetypes, os, pathlib, pwd, re, requests, shutil, signal, subprocess, sys, threading, time
+import base64, contextlib, fcntl, glob, hashlib, importlib.util, json, mimetypes, os, pathlib, pwd, re, requests, shlex, shutil, signal, subprocess, sys, threading, time
 sys.modules.setdefault("agent", sys.modules[__name__])
 
 AGENT_DIR = sys.argv[1] if len(sys.argv) > 1 else "agent"
@@ -316,6 +316,92 @@ def clip(s):
     h = CFG["tool_output_limit"] // 2
     return f"{s[:h]}\n... {len(s) - 2*h} chars truncated, {stash(s)} ...\n{s[-h:]}"
 
+# Single-writer fences: state with exactly one writer, which no tool call may overwrite or delete.
+def _primary_dir():
+    if _is_subconscious():
+        return pathlib.Path(CFG.get("primary_dir") or pathlib.Path(AGENT_DIR).resolve().parent / "agent").resolve()
+    return pathlib.Path(AGENT_DIR).resolve()
+
+def _memory_managed(agent_dir):  # opt/anneal.py renders MEMORY.md once its ledger (or an older units.json) holds units
+    try:
+        if any(k.startswith("unit:") for k in json.loads((agent_dir / "anneal" / "ledger.json").read_text())):
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(json.loads((agent_dir / "anneal" / "units.json").read_text()))
+    except Exception:
+        return False
+
+def _fenced(path):
+    p, primary, own = pathlib.Path(path).resolve(), _primary_dir(), pathlib.Path(AGENT_DIR).resolve()
+    if any(p.is_relative_to(d / "anneal") for d in (primary, own)) or (p == primary / "MEMORY.md" and (_is_subconscious() or _memory_managed(primary))):
+        return (f"error: {path} has a single writer (opt/anneal.py; proposals only through PROPOSE), so direct writes are fenced. "
+                "Use PROPOSE(locus, op, target, diff, rationale, regime) instead: the annealing pass tests the change before it ships"
+                + ("." if "PROPOSE" in TOOL_FNS else ' (enable it by adding "tools/propose" to "opt" in config.json).'))
+    if _is_subconscious() and (p == own / "triggers" or (p.parent == own / "triggers" and p.suffix == ".json")):
+        return f"error: {path} holds your own wake triggers; the harness owns them (single-writer fence), so they cannot be overwritten or deleted."
+    return None
+
+_BASH_WRITERS = ("rm", "unlink", "shred", "truncate", "touch", "tee")
+
+def _copy_targets(name, words, at):  # cp/mv/install/ln write dest and, inside it, each source's name (--parents: its path; -T: its entries)
+    srcs, dest, it = [], None, iter(words[1:])
+    for w in it:
+        if w in ("-t", "--target-directory"):
+            dest = next(it, None)
+        elif w.startswith("--target-directory="):
+            dest = w.split("=", 1)[1]
+        elif not w.startswith("-"):
+            srcs.append(w)
+    if dest is None and srcs:
+        dest = srcs.pop()
+    into = any(w in ("-T", "--no-target-directory") for w in words)
+    found = [m for s in srcs for q in at(s) for m in (glob.glob(q) or [q])]
+    out = []
+    for d in at(dest) if dest else []:
+        out.append(d)
+        if "--parents" in words:
+            out += [os.path.join(d, s.lstrip("/")) for s in srcs]
+            continue
+        for m in found:
+            names = (os.listdir(m) if os.path.isdir(m) else []) if into else [os.path.basename(m.rstrip("/"))]
+            out += [glob.escape(os.path.join(d, n)) for n in names]
+    links = name == "ln" or (name == "cp" and any(w in ("--link", "--symbolic-link") or (w[:1] == "-" and w[1:2] != "-" and {"l", "s"} & set(w[1:])) for w in words))
+    return out + ([glob.escape(m) for m in found] if name == "mv" or links else [])  # moving or linking protected state is writing it
+
+def _bash_fenced(cmd):  # lightweight, fail-closed: redirect targets and the file operands of common writers, resolved against every dir a `cd` may have left the shell in
+    targets, cwds = [], {os.getcwd()}
+    at = lambda w: [os.path.join(c, os.path.expandvars(os.path.expanduser(w))) for c in cwds]
+    for line in cmd.splitlines():
+        try:
+            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            toks = list(lex)
+        except ValueError:
+            continue
+        words = []
+        for i, t in enumerate(toks + [";"]):
+            if not set(t) <= set("();<>|&"):
+                words.append(t)
+                continue
+            while words and ("=" in words[0] or words[0] in ("sudo", "env", "nohup", "command", "exec", "xargs")):
+                words.pop(0)
+            name = os.path.basename(words[0]) if words else ""
+            args = [w for w in words[1:] if not w.startswith("-")]
+            if name == "cd":
+                cwds |= set(at(args[0] if args else "~"))
+            elif name in _BASH_WRITERS or (name in ("sed", "perl") and any(w.startswith("-i") or w.startswith("--in-place") for w in words)):
+                targets += [q for w in args for q in at(w)]
+            elif name in ("cp", "mv", "install", "ln"):
+                targets += _copy_targets(name, words, at)
+            elif name == "dd":
+                targets += [q for w in args if w.startswith("of=") for q in at(w[3:])]
+            if ">" in t and i + 1 < len(toks):
+                targets += at(toks[i + 1])
+            words = []
+    return next((err for t in targets for g in (glob.glob(t) or [t]) if (err := _fenced(g))), None)
+
 def read_file(args):
     path = args["path"]
     try:
@@ -333,11 +419,15 @@ def read_file(args):
 
 def write_file(args):
     path = args["path"]
+    if err := _fenced(path):
+        return err
     open(path, "w").write(args["content"])
     return f"wrote {path} ({len(args['content'])} chars)"
 
 def edit_file(args):
     path, old, new = args["path"], args["old"], args["new"]
+    if err := _fenced(path):
+        return err
     text = open(path).read()
     count = text.count(old)
     if not args.get("replace_all") and count != 1:
@@ -348,6 +438,8 @@ def edit_file(args):
     return f"edited {path}" + (f" ({count} replacements)" if args.get("replace_all") else "")
 
 def bash(args):
+    if err := _bash_fenced(args["cmd"]):
+        return err
     return subprocess.Popen(args["cmd"], shell=True, executable=_BASH, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 def search(args):

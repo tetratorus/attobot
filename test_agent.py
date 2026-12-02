@@ -872,5 +872,136 @@ time.sleep(60)
         self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
 
 
+class SingleWriterFenceTests(unittest.TestCase):
+    def setUp(self):
+        import agent
+        self.agent = agent
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name).resolve()
+        self.primary, self.sub = self.root / "agent", self.root / "subconscious"
+        (self.primary / "anneal" / "proposals").mkdir(parents=True)
+        (self.sub / "triggers").mkdir(parents=True)
+        (self.primary / "MEMORY.md").write_text("- old\n")
+        (self.sub / "triggers" / "primary.json").write_text('{"repeat_s": 60, "cmd": "true"}')
+
+    def _as(self, agent_dir):
+        from unittest import mock
+        return mock.patch.object(self.agent, "AGENT_DIR", str(agent_dir))
+
+    def _run(self, cmd):
+        result = self.agent.bash({"cmd": cmd})
+        if isinstance(result, str):
+            return result
+        return result.communicate(timeout=5)[0]
+
+    def test_unmanaged_memory_stays_writable_by_the_primary(self):
+        mem = self.primary / "MEMORY.md"
+        with self._as(self.primary):
+            self.assertTrue(self.agent.write_file({"path": str(mem), "content": "- a\n"}).startswith("wrote"))
+            self.assertTrue(self.agent.edit_file({"path": str(mem), "old": "- a", "new": "- b"}).startswith("edited"))
+            self._run(f"echo '- c' >> {mem}")
+        self.assertEqual(mem.read_text(), "- b\n- c\n")
+
+    def test_bash_guard_follows_copies_and_every_dir_a_cd_may_leave(self):
+        ledger = self.primary / "anneal" / "ledger.json"
+        ledger.write_text('{"live": 1}')
+        bak = self.root / "bak" / "anneal"
+        bak.mkdir(parents=True)
+        (bak / "ledger.json").write_text('{"stale": 1}')
+        (self.root / "x.txt").write_text("x")
+        (self.root / "l2").symlink_to(self.primary / "anneal" / "proposals")
+        with self._as(self.primary):
+            for cmd in (
+                f"cp -r {bak} {self.primary}/",
+                f"mv {bak} {self.primary}",
+                f"cp -t {self.primary}/anneal {self.root}/x.txt",
+                f"ln -s {self.primary}/anneal/proposals {self.root}/l; echo x > {self.root}/l/../ledger.json",
+                f"cp -al {self.primary}/anneal {self.root}/hl",
+                f"echo x > {self.root}/l2/../ledger.json",
+                f"cp -r -T {self.root}/bak {self.primary}",
+                f"cd {self.root}/bak && cp --parents anneal/ledger.json {self.primary}/",
+                f"sed --in-place=.bak s/live/x/ {ledger}",
+                f"cd {self.primary} && (cd /tmp) && rm anneal/ledger.json",
+                f'cd {self.root}; echo "("; cd agent; echo ")"; rm anneal/ledger.json',
+                f'cd {self.root}; echo ";" cd /tmp; rm agent/anneal/ledger.json',
+                f'echo "<<" X\nrm {ledger}\nX',
+                f"cat > {self.root}/runbook.md <<'EOF'\nrm {ledger}\nEOF",
+            ):
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(self._run(cmd).startswith("error:"))
+            self.assertTrue(self.agent.write_file({"path": str(self.root / "runbook.md"), "content": f"rm {ledger}\n"}).startswith("wrote"))
+            self._run(f"cp {self.root}/x.txt {self.primary}/")
+            (self.root / "build").mkdir()
+            (self.root / "build" / "a.txt").write_text("a")
+            self.assertEqual(self._run(f"cp {self.root}/build/* {self.primary}/"), "")
+        self.assertEqual(ledger.read_text(), '{"live": 1}')
+        self.assertEqual((self.primary / "x.txt").read_text(), "x")
+        self.assertEqual((self.primary / "a.txt").read_text(), "a")
+
+    def test_propose_writes_into_the_running_primary_whatever_its_name(self):
+        bot = self.root / "mybot"
+        bot.mkdir()
+        propose = self.agent._load_module("propose_custom_primary_test", pathlib.Path(__file__).resolve().parent / "opt" / "tools" / "propose.py")
+        with self._as(bot):
+            out = propose.run({"locus": "guidance", "op": "add", "target": "t", "diff": "d", "rationale": "r", "regime": "D"})
+        self.assertTrue(out.startswith("created"), out)
+        self.assertEqual(len(list((bot / "anneal" / "proposals").glob("*.json"))), 1)
+        self.assertEqual(list((self.primary / "anneal" / "proposals").iterdir()), [])
+
+    def test_managed_memory_and_anneal_state_reject_direct_writes(self):
+        anneal_dir = self.primary / "anneal"
+        for name, managed in (("ledger.json", {"unit:a": {"state": "act", "I": 0.0, "x": 0.0, "text": "old"}}), ("units.json", {"a": {"text": "old"}})):
+            with self.subTest(managed_by=name):
+                (anneal_dir / "ledger.json").write_text("{}")
+                (anneal_dir / name).write_text(json.dumps(managed))
+                (anneal_dir / "edits.json").write_text('{"edits": []}')
+                before = {f: f.read_text() for f in (self.primary / "MEMORY.md", anneal_dir / "ledger.json", anneal_dir / "edits.json")}
+                with self._as(self.primary):
+                    for path in before:
+                        for result in (self.agent.write_file({"path": str(path), "content": "x"}),
+                                       self.agent.edit_file({"path": str(path), "old": before[path][:2], "new": "x"}),
+                                       self._run(f"echo x > {path}"), self._run(f"rm -f {path}")):
+                            self.assertTrue(result.startswith("error:") and "single writer" in result and "PROPOSE" in result, result)
+                    traversal = self.primary / "memory" / ".." / "anneal" / "edits.json"
+                    self.assertTrue(self.agent.write_file({"path": str(traversal), "content": "x"}).startswith("error:"))
+                self.assertEqual({f: f.read_text() for f in before}, before)
+                (anneal_dir / name).unlink()
+
+    def test_anneal_state_and_proposal_dropbox_are_fenced_but_propose_and_reads_pass(self):
+        edits = self.primary / "anneal" / "edits.json"
+        edits.write_text('{"edits": []}')
+        pdir = self.primary / "anneal" / "proposals"
+        forged = '{"locus": "guidance", "op": "refine", "target": "u", "diff": "x", "rationale": "r", "regime": "D", "verified": true}'
+        with self._as(self.primary):
+            self.assertTrue(self.agent.write_file({"path": str(edits), "content": "{}"}).startswith("error:"))
+            # the live trace: a self-certified proposal written straight into the drop-box
+            for result in (self.agent.write_file({"path": str(pdir / "p.json"), "content": forged}),
+                           self._run(f"cd {self.primary} && cat > anneal/proposals/$(date +%s)-p.json <<'EOF'\n{forged}\nEOF")):
+                self.assertTrue(result.startswith("error:") and "PROPOSE" in result, result)
+            self.assertEqual(list(pdir.iterdir()), [])
+            propose = self.agent._load_module("propose_fence_test", pathlib.Path(__file__).resolve().parent / "opt" / "tools" / "propose.py")
+            self.assertTrue(propose.run({"locus": "guidance", "op": "add", "target": "t", "diff": "d", "rationale": "r", "regime": "D"}).startswith("created"))
+            self.assertNotIn("verified", json.loads(next(pdir.glob("*.json")).read_text()))
+            self.assertIn('"edits"', self._run(f"cat {edits} > {self.root / 'copy.json'}; cp {edits} {self.root / 'b.json'}; cat {self.root / 'b.json'}"))
+
+    def test_subconscious_cannot_overwrite_or_delete_its_own_triggers_or_primary_memory(self):
+        trig = self.sub / "triggers" / "primary.json"
+        with self._as(self.sub):
+            for result in (self.agent.write_file({"path": str(trig), "content": "{}"}),
+                           self.agent.edit_file({"path": str(trig), "old": "true", "new": "false"}),
+                           self._run(f"rm {trig}"), self._run(f"rm -rf {self.sub / 'triggers'}"),
+                           self._run(f"echo ok; rm {self.sub / 'triggers'}/*"), self._run(f"mv {trig} {self.root}")):
+                self.assertTrue(result.startswith("error:") and "wake triggers" in result, result)
+            self.assertTrue(self.agent.write_file({"path": str(self.primary / "MEMORY.md"), "content": "x"}).startswith("error:"))
+            self.assertTrue(self.agent.write_file({"path": str(self.sub / "MEMORY.md"), "content": "- own\n"}).startswith("wrote"))
+        self.assertEqual(trig.read_text(), '{"repeat_s": 60, "cmd": "true"}')
+        self.assertEqual((self.primary / "MEMORY.md").read_text(), "- old\n")
+        with self._as(self.primary):  # the primary keeps its own triggers
+            heartbeat = self.primary / "triggers" / "heartbeat.json"
+            heartbeat.parent.mkdir()
+            self.assertTrue(self.agent.write_file({"path": str(heartbeat), "content": "{}"}).startswith("wrote"))
+
+
 if __name__ == "__main__":
     unittest.main()
