@@ -20,11 +20,16 @@ _STOP = frozenset({"the", "and", "for", "that", "this", "with", "from", "into", 
 _NEG = frozenset({"never", "don't", "dont", "avoid", "stop", "forbid", "disable", "no", "prohibit"})
 _POS = frozenset({"always", "must", "prefer", "enable", "require", "keep"})
 _SELF_KINDS = frozenset({"harness_promotion", "owner_pushback", "anneal_pass"})
-OWNER_CORRECTION_RE = re.compile(
-    r"^\W*(?:no|nope|nah)\b(?![\s,!.]+(?:problem|worries|rush|need))"
-    r"|\b(?:wrong|incorrect|inaccurate|mistaken|mistake|typo|redo|undo|revert|retract|stop|not now)\b"
-    r"|\b(?:that'?s|this is|it'?s|isn'?t|is not|was not|wasn'?t|not)\s+(?:right|true|correct|accurate|what i)"
-    r"|\b(?:you (?:said|got|wrote|made)|should (?:be|have been|say)|i (?:said|meant|asked for))\b|\bnot\s+[$€£]?\d",
+# Negation-only: an affirmative ("that's right", "it's correct", "you got it", "should be fine") is acceptance,
+# not correction. Lumping them in made every "that's right" settle the act arm as corrected, so the anchor
+# taught the law the opposite of what the owner said.
+OWNER_CORRECTION_RE = re.compile(  # wrongness is asserted or negated correctness, never mere mention of it
+    r"^\W*(?:no|nope|nah)\b(?![\s,!.]+(?:problem|worries|rush|need|doubt|issue|prob|mistake))"
+    r"|(?<!nothing )(?<!anything )(?<!not )\b(?:wrong|incorrect|inaccurate|mistaken|typo|redo|undo|revert|retract|not now)\b"
+    r"|(?<!no )(?<!not a )(?<!no )(?<!without )(?<!any )\bmistakes?\b|(?<!don't )(?<!dont )(?<!never )\bstop\b"
+    r"|\b(?:not|isn't|wasn't|aren't)\s+(?:quite\s+|exactly\s+|really\s+)?(?:right|true|correct|accurate|what i)"
+    r"|\b(?:you (?:said|wrote)|should (?:have been|say|read)|i (?:said|meant|asked for))\b|\bnot\s+[$€£]?\d"
+    r"|\bshould\s+(?:be|say)\s+[$€£]?\d",
     re.IGNORECASE)
 
 def owner_verdict(messages):
@@ -32,7 +37,7 @@ def owner_verdict(messages):
     for m in messages:
         body = re.sub(r"^<system-message>|</system-message>$", "", str(m.get("content") or "")) if isinstance(m, dict) and m.get("role") == "user" else ""
         if body.startswith("[telegram "):
-            return "corrected" if OWNER_CORRECTION_RE.search(body.split("]", 1)[-1]) else "confirmed"
+            return "corrected" if OWNER_CORRECTION_RE.search(body.split("]", 1)[-1].replace("\u2019", "'")) else "confirmed"
     return None
 
 def _read_json(path, default):

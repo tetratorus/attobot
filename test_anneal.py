@@ -650,9 +650,14 @@ class OneElementEngineTests(unittest.TestCase):
 
     # 3. Owner feedback is the external anchor for outward replies
     def test_owner_verdict_detects_corrections_and_moves_on(self):
-        for text in ("That's wrong", "no, it's $149", "it's $149, not $99", "You said Tuesday", "stop pinging me", "Incorrect total"):
+        for text in ("That's wrong", "no, it's $149", "it's $149, not $99", "You said Tuesday", "stop pinging me", "Incorrect total",
+                     "That isn't right", "that\u2019s not correct", "Not quite right", "I meant Friday", "It should say $149",
+                     "please revert that", "not exactly what I asked for", "there's a typo in the total"):
             self.assertEqual(self.law.owner_verdict([{"role": "user", "content": f"[telegram 1] {text}"}]), "corrected", text)
-        for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?"):
+        for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?",
+                     "That's right", "that\u2019s correct", "It's true", "this is accurate", "Exactly right", "Correct!",
+                     "you got it", "You made my day", "should be fine", "don't stop", "nothing wrong with it",
+                     "No doubt, ship it", "no mistakes, thanks"):
             self.assertEqual(self.law.owner_verdict([{"role": "assistant", "content": text}, {"role": "user", "content": f"<system-message>[telegram 2] {text}</system-message>"}]), "confirmed", text)
         self.assertIsNone(self.law.owner_verdict([{"role": "assistant", "content": "It is $99."}, {"role": "user", "content": "[trigger heartbeat] ping"}]))
 
