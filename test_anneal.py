@@ -451,7 +451,8 @@ class UnifiedLedgerTests(unittest.TestCase):
     def test_only_the_act_itself_in_flight_defers_its_settlement(self):
         sd = _load_mod("sd_flight", "opt/subconscious/surprisal_digest.py")
         law, ev = sd._load_law(), [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
-        for flying, want in (({"subconscious-other"}, 1.0), ({"subconscious-loop"}, None)):
+        ev.append({"ts": 3.0, "kind": "nudge", "name": "subconscious-loop2", "materiality": "loop_break"})
+        for flying, want in (({"subconscious-other"}, 1.0), ({"subconscious-loop"}, None), ({"subconscious-loop2"}, None)):
             ledger = {}
             law.choose(ledger, "wake:tool_loop", bounded=False, ctx={"ts": 1.0})
             res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, ev, 0, 1, flying=flying)

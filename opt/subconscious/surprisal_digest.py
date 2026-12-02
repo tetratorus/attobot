@@ -470,7 +470,7 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
         op["acted"] = sorted(set(op.get("acted", ())) | {e.get("name") or ("subconscious-stash" if e.get("kind") == "prune" else "") for e in acts})
         if not op["acted"]:  # remembered: the act's event may leave the event window before its outcome is in
             return law.settle(ledger, key, 0.0)
-        flown = set(op["acted"]) <= set(flying)
+        flown = bool(set(op["acted"]) & set(flying))
         if (verdict is None) if anchored else (flown or not grew):
             return pending()  # the owner's verdict is the outcome; else an act still on its way, or a primary that has not moved, is no evidence
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
