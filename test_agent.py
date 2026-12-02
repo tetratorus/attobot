@@ -178,5 +178,292 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(sub.exists())
 
 
+class BehaviouralAnnealingPhase1Tests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = pathlib.Path(self.temp.name).resolve()
+
+    def _load_mod(self, rel_path, name):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_tool_resolution_case_insensitive_and_bash_command_alias(self):
+        import agent
+        name, fn, args = agent._resolve_tool("Bash", {"command": "echo hi"})
+        self.assertEqual(name, "BASH")
+        self.assertIs(fn, agent.TOOL_FNS["BASH"])
+        self.assertEqual(args["cmd"], "echo hi")
+
+        name2, fn2, args2 = agent._resolve_tool("read_file", {"path": "x"})
+        self.assertEqual(name2, "READ_FILE")
+        self.assertIs(fn2, agent.TOOL_FNS["READ_FILE"])
+        self.assertEqual(args2, {"path": "x"})
+
+        with self.assertRaises(KeyError):
+            agent._resolve_tool("nonexistent_tool", {})
+
+    def test_bash_uses_bin_bash(self):
+        import agent
+        proc = agent.bash({"cmd": "[[ a == a ]] && echo $BASH_VERSION"})
+        out, _ = proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 0)
+        self.assertTrue(out.strip())
+
+    def test_402_backs_off_and_logs_once_instead_of_fatal_exit(self):
+        import agent
+        from unittest import mock
+
+        resp_402 = mock.Mock(status_code=402)
+        resp_402.json.return_value = {"error": "insufficient_balance"}
+        with self.assertRaises(RuntimeError) as ctx:
+            agent.llm_response(resp_402)
+        self.assertNotIsInstance(ctx.exception, agent.FatalLLMError)
+
+        resp_401 = mock.Mock(status_code=401)
+        resp_401.json.return_value = {"error": "bad_key"}
+        with self.assertRaises(agent.FatalLLMError):
+            agent.llm_response(resp_401)
+
+        calls = {"n": 0}
+        def flaky(_messages, _tools):
+            calls["n"] += 1
+            if calls["n"] < 4:
+                raise RuntimeError("llm error 402: insufficient_balance")
+            return {"role": "assistant", "content": "recovered"}
+
+        sleeps = []
+        logged = []
+        with mock.patch.object(agent, "llm", flaky), \
+             mock.patch.object(agent.time, "sleep", side_effect=sleeps.append), \
+             mock.patch.object(agent, "life", side_effect=logged.append):
+            out = agent.llm_w_retry([{"role": "user", "content": "hi"}])
+        self.assertEqual(out["content"], "recovered")
+        self.assertEqual(sleeps, [1, 2, 4])
+        self.assertEqual(len(logged), 1)
+        self.assertIn("402", logged[0])
+
+    def test_cmd_trigger_error_surfaces_stderr_and_logs_event(self):
+        agent_dir = self.root / "agent"
+        (agent_dir / "triggers").mkdir(parents=True)
+        (agent_dir / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "idle"}) + "\n")
+        (agent_dir / "triggers" / "broken.json").write_text(json.dumps({
+            "next": 0,
+            "cmd": "echo 'boom stderr' >&2; exit 2",
+        }))
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import agent,time; agent.CFG['trigger_tick']=.02; agent.start_triggers(); time.sleep(60)", str(agent_dir)],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(lambda: not (agent_dir / "triggers" / "broken.json").exists())
+            wait_for(lambda: "cmd exit 2" in (agent_dir / "messages.jsonl").read_text())
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        self.assertIn("boom stderr", (agent_dir / "messages.jsonl").read_text())
+        events = [json.loads(l) for l in (agent_dir / "anneal" / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["kind"] == "trigger_cmd_error" and e["trigger"] == "broken" and e["returncode"] == 2 for e in events))
+
+    def test_telegram_mirror_only_escalate_not_subconscious(self):
+        agent_dir = self.root / "agent"
+        (agent_dir / "triggers").mkdir(parents=True)
+        (agent_dir / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "idle"}) + "\n")
+        (agent_dir / "triggers" / "subconscious-hint.json").write_text(json.dumps({"next": 0, "message": "private hint"}))
+        (agent_dir / "triggers" / "escalate-urgent.json").write_text(json.dumps({"next": 0, "message": "operator alert"}))
+        sent_log = self.root / "sent.jsonl"
+        code = f"""
+import agent, json, pathlib, time
+agent.CFG['trigger_tick'] = 0.02
+def fake_send(text):
+    with open({str(sent_log)!r}, 'a') as f:
+        f.write(json.dumps(text) + '\\n')
+    return 'sent'
+agent.send_text = fake_send
+agent.start_triggers()
+time.sleep(60)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code, str(agent_dir)],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_for(lambda: not (agent_dir / "triggers" / "subconscious-hint.json").exists()
+                     and not (agent_dir / "triggers" / "escalate-urgent.json").exists())
+            wait_for(lambda: sent_log.exists() and len(sent_log.read_text().splitlines()) >= 1)
+            time.sleep(0.1)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        sent = [json.loads(l) for l in sent_log.read_text().splitlines()]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("[trigger escalate-urgent] operator alert", sent[0])
+
+    def test_collapse_consecutive_start_retry_bursts_and_sanitize_summary(self):
+        import agent
+        from unittest import mock
+
+        msgs = [
+            {"role": "user", "content": "<system-message>[start] provider=openai_compat</system-message>"},
+            {"role": "user", "content": "<system-message>[llm retry in 2s] timeout</system-message>"},
+            {"role": "user", "content": "<system-message>[start] provider=anthropic</system-message>"},
+            {"role": "assistant", "content": "ready"},
+            {"role": "user", "content": "<system-message>[start] solo</system-message>"},
+        ]
+        collapsed = agent._collapse_bursts(msgs)
+        self.assertEqual(len(collapsed), 3)
+        self.assertIn("provider=anthropic (2 earlier collapsed)", collapsed[0]["content"])
+        self.assertEqual(collapsed[1], {"role": "assistant", "content": "ready"})
+        self.assertEqual(collapsed[2]["content"], "<system-message>[start] solo</system-message>")
+        self.assertEqual(agent._collapse_bursts(collapsed), collapsed)
+
+        with mock.patch.object(agent, "life"):
+            dirty = "Summary text.<tool_call>{\"name\":\"BASH\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>\n<｜DSML｜function_calls><invoke name=\"BASH\"/></｜DSML｜function_calls>"
+            self.assertEqual(agent._sanitize_summary(dirty), "Summary text.")
+            only_markup = "<function_calls><invoke name=\"BASH\"></invoke></function_calls>"
+            self.assertEqual(agent._sanitize_summary(only_markup), "(summary unavailable)")
+            json_dump = json.dumps({"tool_calls": [{"id": "1", "function": {"name": "BASH"}}]})
+            self.assertEqual(agent._sanitize_summary(json_dump), "(summary unavailable)")
+
+    def test_silent_idle_compaction_replaces_selfwipe(self):
+        import agent
+        from unittest import mock
+
+        self.assertFalse((ROOT / "opt/subconscious/triggers/selfwipe.json").exists())
+        sub_dir = self.root / "subconscious"
+        sub_dir.mkdir()
+        (sub_dir / "blobs").mkdir()
+        stream = sub_dir / "messages.jsonl"
+        lines = [{"role": "user", "content": f"turn {i} " + ("x" * 60)} for i in range(10)]
+        stream.write_text("".join(json.dumps(m) + "\n" for m in lines))
+
+        with mock.patch.object(agent, "AGENT_DIR", str(sub_dir)), \
+             mock.patch.object(agent, "BLOB_DIR", str(sub_dir / "blobs")), \
+             mock.patch.dict(agent.CFG, {"subconscious_compact_lines": 5, "subconscious_compact_chars": 40000}), \
+             mock.patch.object(agent, "llm", return_value={"role": "assistant", "content": "compact summary"}):
+            self.assertTrue(agent._maybe_compact_subconscious())
+            compacted = stream.read_text().splitlines()
+            self.assertEqual(len(compacted), 1)
+            self.assertIn("compact summary", compacted[0])
+            # Second call is a no-op (under budget)
+            self.assertFalse(agent._maybe_compact_subconscious())
+
+    def test_bounded_subc_tools_prune_nudge_escalate_propose(self):
+        import agent
+        from unittest import mock
+
+        primary = self.root / "agent"
+        sub = self.root / "subconscious"
+        primary.mkdir()
+        sub.mkdir()
+        (primary / "messages.jsonl").write_text("".join(json.dumps({"role": "user", "content": f"m{i}"}) + "\n" for i in range(5)))
+
+        prune = self._load_mod("opt/tools/stash_messages.py", "tool_prune")
+        nudge = self._load_mod("opt/tools/nudge.py", "tool_nudge")
+        escalate = self._load_mod("opt/tools/escalate.py", "tool_escalate")
+        propose = self._load_mod("opt/tools/propose.py", "tool_propose")
+
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)), \
+             mock.patch.dict(agent.CFG, {"primary_dir": str(primary), "escalate_cooldown_s": 1800}):
+            # PRUNE requires reason
+            self.assertTrue(prune.run({"start": 1, "end": 3, "reason": ""}).startswith("error:"))
+            res = prune.run({"start": 1, "end": 3, "reason": "polling loop"})
+            self.assertIn("subconscious-stash.json", res)
+            self.assertEqual(json.loads((primary / "triggers/subconscious-stash.json").read_text())["message"], "STASH_MESSAGE: 1 3")
+
+            # NUDGE requires evidence + valid materiality and blocks escalate- prefix
+            self.assertTrue(nudge.run({"name": "fix", "message": "m", "evidence": "", "materiality": "loop_break"}).startswith("error:"))
+            self.assertTrue(nudge.run({"name": "fix", "message": "m", "evidence": "L3", "materiality": "nitpick"}).startswith("error:"))
+            self.assertTrue(nudge.run({"name": "escalate-spoof", "message": "m", "evidence": "L3", "materiality": "security"}).startswith("error:"))
+            res = nudge.run({"name": "loop", "message": "stop polling", "evidence": "messages.jsonl:1-3", "materiality": "loop_break"})
+            self.assertIn("subconscious-loop.json", res)
+            self.assertIn("[loop_break]", json.loads((primary / "triggers/subconscious-loop.json").read_text())["message"])
+
+            # ESCALATE writes escalate-* and rate-limits subsequent call
+            res1 = escalate.run({"name": "runway", "message": "balance low", "evidence": "LIFE.md:402"})
+            self.assertIn("escalate-runway.json", res1)
+            res2 = escalate.run({"name": "runway2", "message": "again", "evidence": "LIFE.md:402"})
+            self.assertTrue(res2.startswith("error: escalation rate-limited"))
+
+            # PROPOSE validates locus/op/regime and drops into anneal/proposals/
+            self.assertTrue(propose.run({
+                "locus": "guidance", "op": "tool_shim", "target": "MEMORY.md",
+                "diff": "+rule", "rationale": "r", "regime": "D",
+            }).startswith("error:"))
+            res_p = propose.run({
+                "locus": "harness", "op": "tool_shim", "target": "agent.py",
+                "diff": "alias command->cmd", "rationale": "12 slips", "regime": "D",
+            })
+            self.assertIn("proposals", res_p)
+            proposals = list((primary / "anneal/proposals").glob("*.json"))
+            self.assertEqual(len(proposals), 1)
+            payload = json.loads(proposals[0].read_text())
+            self.assertEqual(payload["locus"], "harness")
+            self.assertEqual(payload["status"], "pending")
+            self.assertFalse((primary / "MEMORY.md").exists())
+
+    def test_surprisal_digest_filters_noise_detects_signals_and_adapts(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest")
+        primary = self.root / "agent"
+        primary.mkdir()
+        state = self.root / "subconscious/.surprisal_state.json"
+
+        # 1. Self-echo, stash markers, [start], and idle heartbeat -> completely silent
+        quiet_msgs = [
+            {"role": "user", "content": "<system-message>[start] ok</system-message>"},
+            {"role": "user", "content": "<system-message>[trigger subconscious-loop] stop</system-message>"},
+            {"role": "assistant", "content": "noted"},
+            {"role": "user", "content": "<system-message>10 lines stashed to [stash abcdef123456]</system-message>"},
+            {"role": "user", "content": "<system-message>[trigger heartbeat] check</system-message>"},
+            {"role": "assistant", "content": "nothing to do"},
+        ]
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in quiet_msgs))
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0)
+        self.assertEqual(out, "")
+
+        # 2. Identical consecutive tool loop + repeated errors -> compact digest
+        noisy_msgs = [
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ps\"}"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "error: fail"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "2", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ps\"}"}}]},
+            {"role": "tool", "tool_call_id": "2", "content": "error: fail"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "3", "function": {"name": "BASH", "arguments": "{\"cmd\":\"ps\"}"}}]},
+            {"role": "tool", "tool_call_id": "3", "content": "ok"},
+        ]
+        with (primary / "messages.jsonl").open("a") as f:
+            for m in noisy_msgs:
+                f.write(json.dumps(m) + "\n")
+        out2 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0)
+        self.assertIn("[surprisal digest]", out2)
+        self.assertIn("tool_loop", out2)
+        self.assertIn("repeated_tool_errors", out2)
+
+        # 3. No action taken after wake -> noop_wakes increments -> low-surprisal wake suppressed during cooldown
+        (primary / "MEMORY.md").write_text("a" * 9000)  # memory_near_limit = +1.0 (not urgent, < 2x threshold)
+        out3 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1200.0)
+        self.assertEqual(out3, "")
+        saved = json.loads(state.read_text())
+        self.assertEqual(saved["noop_wakes"], 1)
+
+        # 4. High-stakes event bypasses cooldown immediately
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo rm -rf /tmp/x\"}"}}]}) + "\n")
+        out4 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1210.0)
+        self.assertIn("high_stakes_action", out4)
+
+        # 5. Retractions in anneal/events.jsonl raise effective threshold
+        (primary / "anneal").mkdir(exist_ok=True)
+        (primary / "anneal/events.jsonl").write_text(
+            json.dumps({"ts": 1220.0, "kind": "retraction"}) + "\n" +
+            json.dumps({"ts": 1225.0, "kind": "retraction"}) + "\n"
+        )
+        thresh, stats = sd._adaptive_threshold(sd._load_events(primary), 20, 1.0)
+        self.assertGreaterEqual(thresh, 2.0)
+        self.assertEqual(stats["retractions"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

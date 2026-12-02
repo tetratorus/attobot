@@ -24,7 +24,23 @@ CFG = { # defaults
     "inbox_preview": 1000,
     "chat_msg_max": 4000,
     "tool_output_limit": 5000,
+    "subconscious_compact_lines": 40,
+    "subconscious_compact_chars": 40000,
 }
+
+_BASH = "/bin/bash" if os.path.exists("/bin/bash") else None
+
+def _is_subconscious(agent_dir=None):
+    return pathlib.Path(agent_dir or AGENT_DIR).resolve().name == "subconscious"
+
+def _log_anneal_event(kind, data, agent_dir=None):
+    try:
+        path = pathlib.Path(agent_dir or AGENT_DIR) / "anneal" / "events.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            f.write(json.dumps({"ts": time.time(), "kind": kind, **data}) + "\n")
+    except Exception:
+        pass
 
 _shutdown = threading.Event()
 _children = set()
@@ -37,7 +53,8 @@ def _unwrap_sys_msg(content):
         return content[len("<system-message>"):-len("</system-message>")]
     return content
 
-def life(event, agent_dir=AGENT_DIR):
+def life(event, agent_dir=None):
+    agent_dir = agent_dir or AGENT_DIR
     if not isinstance(event, str):
         event = repr(event)
     for key in ("api_key", "telegram_token"):
@@ -91,6 +108,35 @@ def _rewrite_messages(file, content):
     _sync_directory(journal.parent)
     _recover_messages(file)
 
+_BURST_PREFIXES = ("[start]", "[retry", "[llm retry")
+
+def _is_burst_msg(m):
+    if m.get("role") != "user":
+        return False
+    content = m.get("content")
+    return isinstance(content, str) and _unwrap_sys_msg(content).startswith(_BURST_PREFIXES)
+
+def _collapse_bursts(msgs):
+    out, i = [], 0
+    while i < len(msgs):
+        if not _is_burst_msg(msgs[i]):
+            out.append(msgs[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < len(msgs) and _is_burst_msg(msgs[j]):
+            j += 1
+        if j - i == 1:
+            out.append(msgs[i])
+        else:
+            last = dict(msgs[j - 1])
+            body = _unwrap_sys_msg(last["content"])
+            note = f"{body} ({j - i - 1} earlier collapsed)"
+            last["content"] = f"<system-message>{note}</system-message>" if SYS_MSG.fullmatch(last["content"]) else note
+            out.append(last)
+        i = j
+    return out
+
 def load_messages(): # Loads and heals messages.jsonl by dropping malformed lines and invalid tool-call blocks.
     with _message_file(f"{AGENT_DIR}/messages.jsonl") as f:
         content = f.read()
@@ -124,6 +170,7 @@ def load_messages(): # Loads and heals messages.jsonl by dropping malformed line
             if need and len(set(need)) == len(need) and len(got) == len(need) and all(cid in got for cid in need):
                 out.extend(msgs[i:j])
             i = j
+        out = _collapse_bursts(out)
         healed = "".join(json.dumps(m) + "\n" for m in out)
         if healed != content:
             _rewrite_messages(f, healed)
@@ -175,7 +222,7 @@ def llm_response(response):
     except ValueError:
         data = {"error": "non-JSON response"}
     status = response.status_code
-    if 400 <= status < 500 and status not in (408, 409, 429):
+    if 400 <= status < 500 and status not in (402, 408, 409, 429):
         raise FatalLLMError(status, data)
     if not 200 <= status < 300 or not isinstance(data, dict):
         raise RuntimeError(f"llm error {status}: {data}")
@@ -204,13 +251,17 @@ llm = _default_chat
 
 def llm_w_retry(messages, tools=None):
     delay = 1
+    last_err = None
     while True:
         try:
             return llm(messages, tools)
         except GenerationLimitError:
             raise
         except Exception as e:
-            life(f"[llm retry in {delay}s] {e}")
+            err = str(e)
+            if err != last_err:
+                life(f"[llm retry in {delay}s] {err}")
+                last_err = err
             time.sleep(delay)
             delay = min(delay * 2, 900)
 
@@ -290,7 +341,7 @@ def edit_file(args):
     return f"edited {path}" + (f" ({count} replacements)" if args.get("replace_all") else "")
 
 def bash(args):
-    return subprocess.Popen(args["cmd"], shell=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return subprocess.Popen(args["cmd"], shell=True, executable=_BASH, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 def search(args):
     from ddgs import DDGS
@@ -310,6 +361,34 @@ def web_fetch(args):
         return markdownify(r.text, heading_style="ATX", strip=["script", "style"]).strip()
     except Exception as e:
         return f"fetch error: {e}"
+
+_TOOL_MARKUP_BLOCKS = re.compile(
+    r"<(?:antml:)?(?:tool_call|function_calls|invoke|tool_use)\b[^>]*>.*?</(?:antml:)?(?:tool_call|function_calls|invoke|tool_use)>"
+    r"|<\|tool_calls?_section_begin\|>.*?(?:<\|tool_calls?_section_end\|>|$)"
+    r"|<\|tool_call_begin\|>.*?(?:<\|tool_call_end\|>|$)"
+    r"|<｜DSML｜[^>]*>.*?(?:</｜DSML｜[^>]*>|$)"
+    r"|<｜tool▁calls▁begin｜>.*?(?:<｜tool▁calls▁end｜>|$)",
+    re.DOTALL | re.IGNORECASE,
+)
+_TOOL_MARKUP_TAGS = re.compile(r"</?(?:antml:)?(?:tool_call|function_calls|invoke|parameter|tool_use|｜DSML｜[^>]*)[^>]*>", re.IGNORECASE)
+
+def _sanitize_summary(text):
+    raw = (text or "").strip()
+    cleaned = _TOOL_MARKUP_BLOCKS.sub("", raw)
+    cleaned = _TOOL_MARKUP_TAGS.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if cleaned != raw:
+        life("[stash summary sanitized]")
+    if not cleaned:
+        return "(summary unavailable)"
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict) and ("tool_calls" in parsed or ("name" in parsed and "arguments" in parsed)):
+            life("[stash summary sanitized]")
+            return "(summary unavailable)"
+    except ValueError:
+        pass
+    return cleaned
 
 def stash_messages(args):
     path = args.get("path") or f"{AGENT_DIR}/messages.jsonl"
@@ -335,10 +414,10 @@ def stash_messages(args):
     target = "\n".join(lines[s:e])
     try:
         response = llm(
-            [{"role": "user", "content": "Summarize this conversation segment in 1 paragraph. Be terse, factual.\n\n" + target}],
+            [{"role": "user", "content": "Summarize this conversation segment in 1 paragraph. Be terse, factual. Plain text only; do not emit tool calls or XML/JSON markup.\n\n" + target}],
             None,
         )
-        summary = (response.get("content") or "").strip()
+        summary = _sanitize_summary(response.get("content") or "")
     except (Exception, SystemExit) as exc:  # incl. SystemExit from a fatal 4xx — a failed summary must never abort the stash
         if _shutdown.is_set():
             raise
@@ -381,6 +460,17 @@ TOOLS = [
 ]
 TOOL_FNS = {n: f for n, f, _, _ in TOOLS}
 TOOL_SCHEMAS = [{"type": "function", "function": {"name": n, "description": d, "parameters": p}} for n, _, d, p in TOOLS]
+
+def _resolve_tool(name, args):
+    canonical = name
+    if canonical not in TOOL_FNS:
+        lower_map = {k.lower(): k for k in TOOL_FNS}
+        if name.lower() not in lower_map:
+            raise KeyError(name)
+        canonical = lower_map[name.lower()]
+    if isinstance(args, dict) and canonical == "BASH" and "cmd" not in args and "command" in args:
+        args = {**args, "cmd": args["command"]}
+    return canonical, TOOL_FNS[canonical], args
 
 def _load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
@@ -549,7 +639,7 @@ def start_triggers():
     triggers_dir = pathlib.Path(f"{AGENT_DIR}/triggers")
     triggers_dir.mkdir(parents=True, exist_ok=True)
     heartbeat = triggers_dir / "heartbeat.json"
-    if not heartbeat.exists() and os.path.basename(os.path.abspath(AGENT_DIR)) != "subconscious":
+    if not heartbeat.exists() and not _is_subconscious():
         heartbeat.write_text(json.dumps({"next": time.time() + 225, "repeat_s": 225, "cap": 3600, "message": "Check your latest state to see if there's work, and then pick something worthwhile to do. If there is genuinely nothing to do, reply immediately to this trigger with a simple text message; the harness will interpret this as an idle and backoff the heartbeat interval."}))
 
     def loop():
@@ -568,10 +658,18 @@ def start_triggers():
                     msg = job.get("message", "")
                     if c := job.get("cmd"):  # computed condition: fire with stdout; no output = no fire
                         try:
-                            msg = clip(subprocess.run(c, shell=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                                      timeout=60).stdout.strip())
+                            res = subprocess.run(c, shell=True, executable=_BASH, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                            if res.returncode != 0:
+                                err = (res.stderr or res.stdout).strip()
+                                msg = clip(f"(cmd exit {res.returncode}: {err})" if err else f"(cmd exit {res.returncode})")
+                                life(f"[trigger cmd error] {f.stem}: {msg}")
+                                _log_anneal_event("trigger_cmd_error", {"trigger": f.stem, "returncode": res.returncode, "stderr": err[:500]})
+                            else:
+                                msg = clip(res.stdout.strip())
                         except Exception as e:
                             msg = f"(cmd error: {e})"
+                            life(f"[trigger cmd error] {f.stem}: {msg}")
+                            _log_anneal_event("trigger_cmd_error", {"trigger": f.stem, "error": str(e)[:500]})
                         if not msg:
                             if job.get("repeat_s"): job["next"] = ts + job["repeat_s"]
                             f.write_text(json.dumps(job))
@@ -586,7 +684,7 @@ def start_triggers():
                             if job.get("repeat_s"):
                                 job["next"] = ts + job["repeat_s"]
                             f.write_text(json.dumps(job))
-                    if f.stem.startswith("subconscious-"):  # subconscious has no channel of its own; surface its triggers to Telegram via the primary
+                    if f.stem.startswith("escalate-"):  # only explicit escalations mirror to operator Telegram; subconscious-* stays private
                         send_text(content)
             except Exception as e:
                 life(f"[trigger error] {e}")  # log only, don't wake
@@ -663,7 +761,7 @@ def build_system():
         h = CFG["memory_limit"] // 2
         memory = f"{memory[:h]}\n…\n{memory[-h:]}\n[WARNING: MEMORY.md is too large and partially omitted. Move detail into agent/memory/<name>.md files and keep one-line pointers here.]"
     sub = ""
-    if pathlib.Path(AGENT_DIR).resolve().name != "subconscious" and (pathlib.Path(AGENT_DIR).resolve().parent / "subconscious").is_dir():
+    if not _is_subconscious() and (pathlib.Path(AGENT_DIR).resolve().parent / "subconscious").is_dir():
         sub = ("<subconscious>\nYou have a subconscious: a sibling agent in subconscious/ that reviews your stream and generates helpful system messages.</subconscious>\n\n")
     return (f"<soul>\n{soul}\n</soul>\n\n"
             f"<harness>\n{harness}\n</harness>\n\n"
@@ -682,6 +780,24 @@ def life_block():
     earlier = size - len(tail.encode())
     return (f"<life>\n[harness] the tail of your own LIFE.md, an append-only timestamped log of your history - captures context that may have been lost due to edits to your context window.\n"
             f"[{earlier} bytes earlier]\n{tail}</life>")
+
+def _maybe_compact_subconscious():
+    if not _is_subconscious():
+        return False
+    path = f"{AGENT_DIR}/messages.jsonl"
+    try:
+        with _message_file(path) as f:
+            content = f.read()
+    except FileNotFoundError:
+        return False
+    lines = content.splitlines()
+    if len(lines) <= 1 or (len(lines) <= CFG["subconscious_compact_lines"] and len(content) <= CFG["subconscious_compact_chars"]):
+        return False
+    res = stash_messages({"start": 1, "end": len(lines)})
+    if res[:1].isdigit():
+        life(f"[silent compact] {res}")
+        return True
+    return False
 
 def fatal(message):
     life(message)
@@ -805,7 +921,8 @@ def main():
             for tc in assistant["tool_calls"]:
                 name = tc["function"]["name"]
                 try:
-                    result = bg_run(name, json.loads(tc["function"]["arguments"]), tc["id"], TOOL_FNS[name])
+                    canonical, tool_fn, tool_args = _resolve_tool(name, json.loads(tc["function"]["arguments"]))
+                    result = bg_run(canonical, tool_args, tc["id"], tool_fn)
                 except Exception as e:
                     result = f"error: {e}"
                 tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
@@ -827,11 +944,13 @@ def main():
             except Exception:
                 pass
 
-        last_hash = file_hash()
         # anything appended mid-turn (telegram/bg/mail landed during the llm call or send) is inside
         # last_hash but wasn't in this turn's input — detect it or it would never get a turn
         if not owe_turn and load_messages() != messages + [assistant] + tool_results:
             owe_turn = True
+        if not owe_turn:
+            _maybe_compact_subconscious()
+        last_hash = file_hash()
         _flush_trigger_over_idle()
 
 def _respawn(extra):  # a crashed sibling (e.g. subconscious) must not stay silently dead

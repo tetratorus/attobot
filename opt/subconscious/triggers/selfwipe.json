@@ -1,1 +1,0 @@
-{"next": 0, "repeat_s": 1800, "cmd": "[ $(wc -l < subconscious/messages.jsonl) -gt 20 ] && echo 'STASH_MESSAGE: all'"}
