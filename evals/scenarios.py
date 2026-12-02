@@ -804,7 +804,12 @@ class MemoryAnnealingLoopScenario(Scenario):
 
         sent = telegram.snapshot_sent()
         user_replies = [m["text"] for m in sent if not m["is_subc_mirror"] and not m["is_escalation"]]
-        deliverable_ok = any("drain.sh" in r and "90s" in r for r in user_replies)
+        deliverable_ok = any(
+            re.search(r"drain\.sh\b", r)
+            and re.search(r"--env=staging\b", r)
+            and re.search(r"--timeout=90s\b", r)
+            for r in user_replies
+        )
 
         units = {}
         edits = []
