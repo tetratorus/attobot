@@ -40,7 +40,7 @@ def owner_verdict(messages):
             text = OWNER_PRAISED_FIX_RE.sub("", body.split("]", 1)[-1].replace("\u2019", "'"))
             return "corrected" if OWNER_CORRECTION_RE.search(text) else "confirmed"
     return None
-OWNER_PRAISED_FIX_RE = re.compile(r"(?<!n't )(?<!not )(?<!never )\bfix(?:ed|ing)\s+(?:(?:the|those|these|that|this|my|all|a|some)\s+)?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # praise for a repair, not a correction
+OWNER_PRAISED_FIX_RE = re.compile(r"(?<!n't )(?<!not )(?<!never )\bfix(?:ed|ing)\s+(?:(?:the|those|these|that|this|my|your|our|all|both|each|every|a|some)\s+)?(?:(?:\d+|two|three|four|five|few|several|many)\s+)?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # praise for a repair, not a correction
 
 def in_flight(primary):
     """Trigger names of acts still on their way to the primary (trigger file, queue, or a stash directive not yet landed)."""
