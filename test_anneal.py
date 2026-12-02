@@ -772,8 +772,9 @@ class SingleWriterFenceAnnealTests(unittest.TestCase):
             (primary / "MEMORY.md").write_text("- manual user note\n")
             prop = {"locus": "guidance", "op": "add", "target": "audit_log_rule", "diff": "Write audit summaries to audit.txt before replying.",
                     "rationale": "verified", "regime": "D", "verified": True}
+            (primary / "anneal" / "proposals" / "p.json").write_text(json.dumps(prop))  # the harness's own fixture, not a tool call
             with mock.patch.object(agent, "AGENT_DIR", str(primary)):
-                self.assertTrue(agent.write_file({"path": str(primary / "anneal" / "proposals" / "p.json"), "content": json.dumps(prop)}).startswith("wrote"))
+                self.assertTrue(agent.write_file({"path": str(primary / "anneal" / "proposals" / "q.json"), "content": json.dumps(prop)}).startswith("error:"))
                 self.assertTrue(agent.write_file({"path": str(primary / "MEMORY.md"), "content": "- still unmanaged\n"}).startswith("wrote"))
                 anneal.run_pass(primary)
                 mem = (primary / "MEMORY.md").read_text()

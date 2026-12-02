@@ -335,19 +335,19 @@ def _memory_managed(agent_dir):  # opt/anneal.py renders MEMORY.md once its ledg
 
 def _fenced(path):
     p, primary, own = pathlib.Path(path).resolve(), _primary_dir(), pathlib.Path(AGENT_DIR).resolve()
-    proposals = primary / "anneal" / "proposals"
-    anneal_owned = any(p.is_relative_to(d / "anneal") and not p.is_relative_to(d / "anneal" / "proposals") for d in (primary, own))
-    if anneal_owned or (p == primary / "MEMORY.md" and (_is_subconscious() or _memory_managed(primary))):
-        return (f"error: {path} has a single writer (opt/anneal.py); direct writes are fenced. Propose the change instead: "
-                f"PROPOSE(locus, op, target, diff, rationale, regime), or WRITE_FILE a proposal JSON with those fields into {proposals}/.")
+    if any(p.is_relative_to(d / "anneal") for d in (primary, own)) or (p == primary / "MEMORY.md" and (_is_subconscious() or _memory_managed(primary))):
+        return (f"error: {path} has a single writer (opt/anneal.py; proposals only through PROPOSE), so direct writes are fenced. "
+                "Use PROPOSE(locus, op, target, diff, rationale, regime) instead: the annealing pass tests the change before it ships"
+                + ("." if "PROPOSE" in TOOL_FNS else ' (enable it by adding "tools/propose" to "opt" in config.json).'))
     if _is_subconscious() and (p == own / "triggers" or (p.parent == own / "triggers" and p.suffix == ".json")):
         return f"error: {path} holds your own wake triggers; the harness owns them (single-writer fence), so they cannot be overwritten or deleted."
     return None
 
 _BASH_WRITERS = {"rm": 0, "unlink": 0, "shred": 0, "truncate": 0, "touch": 0, "tee": 0, "mv": 0, "cp": -1, "install": -1, "ln": -1}
 
-def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of common writers
-    targets = []
+def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of common writers, resolved past any `cd`
+    targets, cwd = [], os.getcwd()
+    at = lambda w: os.path.join(cwd, os.path.expandvars(os.path.expanduser(w)))
     for line in cmd.splitlines():
         try:
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
@@ -360,18 +360,20 @@ def _bash_fenced(cmd):  # lightweight: redirect targets and the file operands of
             if not set(t) <= set("();<>|&"):
                 words.append(t)
                 continue
-            if ">" in t and i + 1 < len(toks):
-                targets.append(toks[i + 1])
             while words and ("=" in words[0] or words[0] in ("sudo", "env", "nohup", "command", "exec", "xargs")):
                 words.pop(0)
             name = os.path.basename(words[0]) if words else ""
             args = [w for w in words[1:] if not w.startswith("-")]
-            if name in _BASH_WRITERS:
-                targets += args[_BASH_WRITERS[name]:]
+            if name == "cd":
+                cwd = at(args[0] if args else "~")
+            elif name in _BASH_WRITERS:
+                targets += map(at, args[_BASH_WRITERS[name]:])
             elif name in ("sed", "perl") and any(w.startswith("-i") or w == "--in-place" for w in words):
-                targets += args
+                targets += map(at, args)
             elif name == "dd":
-                targets += [w[3:] for w in args if w.startswith("of=")]
+                targets += [at(w[3:]) for w in args if w.startswith("of=")]
+            if ">" in t and i + 1 < len(toks):
+                targets.append(at(toks[i + 1]))
             words = []
     return next((err for t in targets for g in (glob.glob(t) or [t]) if (err := _fenced(g))), None)
 

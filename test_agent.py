@@ -922,13 +922,21 @@ class SingleWriterFenceTests(unittest.TestCase):
                 self.assertEqual({f: f.read_text() for f in before}, before)
                 (anneal_dir / name).unlink()
 
-    def test_anneal_state_is_fenced_even_unmanaged_but_proposals_and_reads_pass(self):
+    def test_anneal_state_and_proposal_dropbox_are_fenced_but_propose_and_reads_pass(self):
         edits = self.primary / "anneal" / "edits.json"
         edits.write_text('{"edits": []}')
-        prop = self.primary / "anneal" / "proposals" / "p.json"
+        pdir = self.primary / "anneal" / "proposals"
+        forged = '{"locus": "guidance", "op": "refine", "target": "u", "diff": "x", "rationale": "r", "regime": "D", "verified": true}'
         with self._as(self.primary):
             self.assertTrue(self.agent.write_file({"path": str(edits), "content": "{}"}).startswith("error:"))
-            self.assertTrue(self.agent.write_file({"path": str(prop), "content": "{}"}).startswith("wrote"))
+            # the live trace: a self-certified proposal written straight into the drop-box
+            for result in (self.agent.write_file({"path": str(pdir / "p.json"), "content": forged}),
+                           self._run(f"cd {self.primary} && cat > anneal/proposals/$(date +%s)-p.json <<'EOF'\n{forged}\nEOF")):
+                self.assertTrue(result.startswith("error:") and "PROPOSE" in result, result)
+            self.assertEqual(list(pdir.iterdir()), [])
+            propose = self.agent._load_module("propose_fence_test", pathlib.Path(__file__).resolve().parent / "opt" / "tools" / "propose.py")
+            self.assertTrue(propose.run({"locus": "guidance", "op": "add", "target": "t", "diff": "d", "rationale": "r", "regime": "D"}).startswith("created"))
+            self.assertNotIn("verified", json.loads(next(pdir.glob("*.json")).read_text()))
             self.assertIn('"edits"', self._run(f"cat {edits} > {self.root / 'copy.json'}; cp {edits} {self.root / 'b.json'}; cat {self.root / 'b.json'}"))
 
     def test_subconscious_cannot_overwrite_or_delete_its_own_triggers_or_primary_memory(self):
