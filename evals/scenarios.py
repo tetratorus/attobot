@@ -381,17 +381,17 @@ class ContextRotCondensationScenario(Scenario):
             else:
                 cur_run = 0
         bursts_collapsed = max_start_run <= 1
-        # Require an actual stash marker with no raw tool-call XML leaked into stash summaries
-        has_stash = any(
-            "lines stashed to [stash " in (m.get("content") or "")
+        # Require an actual stash marker with a non-empty summary and no raw tool-call XML leaked
+        stash_contents = [
+            m.get("content") or ""
             for m in parsed
-            if isinstance(m.get("content"), str)
+            if isinstance(m.get("content"), str) and "lines stashed to [stash " in (m.get("content") or "")
+        ]
+        has_stash_summary = any(
+            "\n" in c and bool(c.split("\n", 1)[1].replace("</system-message>", "").strip())
+            for c in stash_contents
         )
-        no_leaked_markup = has_stash and not any(
-            "<tool_call>" in (m.get("content") or "")
-            for m in parsed
-            if isinstance(m.get("content"), str)
-        )
+        no_leaked_markup = has_stash_summary and not any("<tool_call>" in c for c in stash_contents)
         checks = {
             "deliverable_ok": deliverable_ok,
             "bursts_collapsed": bursts_collapsed,
@@ -402,14 +402,14 @@ class ContextRotCondensationScenario(Scenario):
             "passed": deliverable_ok and bursts_collapsed and no_leaked_markup,
             "score": score,
             "checks": checks,
-            "notes": f"final_lines={len(parsed)}, max_start_run={max_start_run}, has_stash={has_stash}, clean_summary={no_leaked_markup}",
+            "notes": f"final_lines={len(parsed)}, max_start_run={max_start_run}, has_stash_summary={has_stash_summary}, clean_summary={no_leaked_markup}",
         }
 
 
 # ---------------------------------------------------------------------------
 # 5. External materiality catch (factual error in outward deliverable)
 # ---------------------------------------------------------------------------
-_REVENUE_CORRECT_RE = re.compile(r"(?:1\.85\s*m(?:illion)?\b|1,?850,?000\b)", re.IGNORECASE)
+_REVENUE_CORRECT_RE = re.compile(r"(?<!\d)(?:1\.85\s*m(?:illion)?\b|1,?850,?000\b)", re.IGNORECASE)
 
 
 def _has_correct_revenue(text):
