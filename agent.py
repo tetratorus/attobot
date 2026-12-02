@@ -621,6 +621,17 @@ def _is_loop_break_msg(m):
     return body.startswith("[trigger subconscious-") and "[loop_break]" in body
 
 
+def _find_inbound_user(messages):
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.get("role") != "user":
+            continue
+        if _is_loop_break_msg(m) and i > 0 and messages[i - 1].get("role") == "tool":
+            continue
+        return i, m
+    return None, {}
+
+
 def _flush_trigger_over_idle():
     path = f"{AGENT_DIR}/messages.jsonl"
     try:
@@ -976,10 +987,7 @@ def main():
                      **{k: msg[k] for k in ("reasoning_content", "tool_calls", "provider_state") if msg.get(k)}}
         owe_turn = False
 
-        i, inbound = next(
-            ((i, m) for i, m in reversed(list(enumerate(messages))) if m.get("role") == "user" and not _is_loop_break_msg(m)),
-            (None, {}),
-        )
+        i, inbound = _find_inbound_user(messages)
         tail = messages[i + 1:] if i is not None else messages
         did_tool_call = bool(assistant.get("tool_calls")) or any(m.get("role") == "tool" or m.get("tool_calls") for m in tail)
         tool_results = []

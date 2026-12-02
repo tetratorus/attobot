@@ -883,6 +883,25 @@ time.sleep(60)
         self.assertEqual(len(flushed), 3)
         self.assertIn("[loop_break]", flushed[-1]["content"])
         self.assertTrue((primary_flush / "trigger-queue/001.json").exists())
+
+        # 8. _find_inbound_user skips mid-loop [loop_break] nudges (preceded by tool)
+        #    so Telegram replies still send, but keeps idle [loop_break] nudges private
+        mid_loop = [
+            {"role": "user", "content": "[telegram 1] check status"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "BASH", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "user", "content": "<system-message>[trigger subconscious-break] [loop_break] stop</system-message>"},
+        ]
+        _, inbound_mid = agent._find_inbound_user(mid_loop)
+        self.assertEqual(inbound_mid["content"], "[telegram 1] check status")
+
+        idle_nudge = [
+            {"role": "user", "content": "[telegram 1] check status"},
+            {"role": "assistant", "content": "All green."},
+            {"role": "user", "content": "<system-message>[trigger subconscious-break] [loop_break] stop</system-message>"},
+        ]
+        _, inbound_idle = agent._find_inbound_user(idle_nudge)
+        self.assertIn("[trigger subconscious-break]", inbound_idle["content"])
         self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
 
 
