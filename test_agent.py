@@ -505,7 +505,7 @@ time.sleep(60)
 
         # 2. An action stays unscored until the primary has had a chance to act on it, then earns credit
         (primary / "anneal").mkdir(exist_ok=True)
-        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1070.0, "kind": "nudge", "primary_lines": 3}) + "\n")
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1070.0, "kind": "nudge", "materiality": "security", "primary_lines": 3}) + "\n")
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0, rng=MEAN_DRAW), "")
         self.assertIn("open", json.loads((primary / "anneal/ledger.json").read_text())["wake:high_stakes_action"])
         with (primary / "messages.jsonl").open("a") as f:

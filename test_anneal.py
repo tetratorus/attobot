@@ -422,6 +422,20 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
 
 
 class UnifiedLedgerTests(unittest.TestCase):
+    def test_action_credits_only_signals_it_answers(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sd_credit", pathlib.Path(__file__).parent / "opt/subconscious/surprisal_digest.py")
+        sd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sd)
+        law, ledger = sd._load_law(), {}
+        for sig in ("tool_loop", "outward_attachment"):
+            law.ledger_choose(ledger, "wake:" + sig, prior=(8.0, 0.0), bounded=False, ctx={"ts": 1.0})
+        ev = [{"ts": 2.0, "kind": "nudge", "materiality": "loop_break"}]
+        res = {sig: sd._settle(law, ledger, "wake:" + sig, ledger["wake:" + sig]["open"], set(), False, True, True, ev, 0, 1)
+               for sig in ("tool_loop", "outward_attachment")}
+        self.assertEqual(res["tool_loop"]["v"], 1.0)
+        self.assertEqual(res["outward_attachment"]["v"], 0.0)
+
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
 

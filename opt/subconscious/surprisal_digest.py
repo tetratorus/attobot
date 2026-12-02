@@ -407,6 +407,22 @@ def _summarize_msg(ln, m):
 ACTION_KINDS = ("nudge", "prune", "escalate", "proposal")
 ERROR_SIGNALS = ("repeated_tool_errors", "trigger_cmd_error", "stale_escalation")
 UNBOUNDED_SIGNALS = ("high_stakes_action",)
+# Credit assignment: an action settles only the signals it answers; escalate and proposal answer any.
+ANSWERS = {
+    "prune": ("context_rot", "context_stash", "tool_output_clip", "memory_near_limit"),
+    "loop_break": ("tool_loop", "repeated_tool_errors", "trigger_cmd_error"),
+    "external_output": ("outward_reply", "outward_attachment", "outward_smalltalk", "file_deliverable", "peer_mail"),
+    "security": ("high_stakes_action",),
+    "irreversible": ("high_stakes_action",),
+    "money_runway": ("high_stakes_action",),
+}
+
+
+def _answers(e, sig):
+    kind = e.get("kind")
+    if kind in ("escalate", "proposal"):
+        return True
+    return sig in ANSWERS.get("prune" if kind == "prune" else e.get("materiality"), ())
 # Author priors enter like owner orders (starting inertia, overturned by evidence): every detector is
 # authored as worth a wake, except a reply with no checkable claim, which is authored as not worth one.
 REST_AUTHORED = ("outward_smalltalk",)
@@ -445,7 +461,7 @@ def _watcher_state(subc_dir):
 def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now):
     sig = key.split(":", 1)[1]
     if op["arm"] == "act":
-        acted = any(e.get("kind") in ACTION_KINDS and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
+        acted = any(e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
         if not acted:
             return law.ledger_settle(ledger, key, 0.0)
         if not grew:
