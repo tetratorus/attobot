@@ -47,7 +47,7 @@ def _jaccard(a, b):
     return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
 
 def _norm_text(s):
-    return " ".join((s or "").lower().split()).rstrip(".!?")
+    return " ".join((s or "").split()).rstrip(".!?")
 
 def _is_clash(a, b, same_target=False):
     if _norm_text(a) == _norm_text(b):

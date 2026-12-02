@@ -360,20 +360,33 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual(stats["pushbacks"], 0)
         self.assertEqual(json.loads((self.primary / "anneal" / "units.json").read_text())["tone"]["inertia"], anneal.OWNER_START_INERTIA * 2)
 
-        # Opposite proposals ("Always run tests" vs "Do not run tests") must NOT merge as duplicates
+        # Opposite proposals with high lexical overlap (>=0.75 Jaccard) must NOT merge as duplicates
         pdir = self.primary / "anneal" / "proposals"
         pdir.mkdir(parents=True, exist_ok=True)
+        pos_diff = "Always run full unit integration smoke tests before merge."
+        neg_diff = "Never run full unit integration smoke tests before merge."
+        self.assertGreaterEqual(anneal._jaccard(pos_diff, neg_diff), 0.75)
         (pdir / "1-pos.json").write_text(json.dumps({
             "id": "pos", "ts": t0 + 2, "locus": "guidance", "op": "add", "target": "ci",
-            "diff": "Always run integration tests before merge.", "rationale": "r1", "regime": "P",
+            "diff": pos_diff, "rationale": "r1", "regime": "P",
         }))
         (pdir / "2-neg.json").write_text(json.dumps({
             "id": "neg", "ts": t0 + 3, "locus": "guidance", "op": "add", "target": "ci",
-            "diff": "Do not run integration tests before merge.", "rationale": "r2", "regime": "P",
+            "diff": neg_diff, "rationale": "r2", "regime": "P",
+        }))
+        # Case-sensitive short flag proposals (-v vs -V) must remain distinct
+        (pdir / "2b-lower.json").write_text(json.dumps({
+            "id": "flag-v", "ts": t0 + 3.1, "locus": "guidance", "op": "add", "target": "cli-flag",
+            "diff": "Use -v.", "rationale": "r", "regime": "P",
+        }))
+        (pdir / "2c-upper.json").write_text(json.dumps({
+            "id": "flag-V", "ts": t0 + 3.2, "locus": "guidance", "op": "add", "target": "cli-flag",
+            "diff": "Use -V.", "rationale": "r", "regime": "P",
         }))
         anneal.run_pass(self.primary)
         edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
         self.assertEqual(len([e for e in edits if e["target"] == "ci"]), 2)
+        self.assertEqual(len([e for e in edits if e["target"] == "cli-flag"]), 2)
 
         # Pre-creation deviations must NOT evict a newly created rule; post-creation trigger_cmd_error must match
         (pdir / "3-trig.json").write_text(json.dumps({
