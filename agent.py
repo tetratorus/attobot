@@ -491,11 +491,11 @@ def _sanitize_summary(text):
 
 def stash_messages(args, skip=None):  # skip: the row of the directive being run, which leaves in this rewrite unarchived
     path = args.get("path") or f"{AGENT_DIR}/messages.jsonl"
-    keep = lambda rows, at: [r for i, r in enumerate(rows, at) if i != skip]
-
     with _message_file(path) as f:
         lines = f.read().splitlines()
     n = len(lines)
+    at = lines.index(skip) if skip in lines else None
+    keep = lambda rows, i0: [r for i, r in enumerate(rows, i0) if i != at]
 
     if "start" in args and "end" in args:
         s, e = int(args["start"]) - 1, int(args["end"])
@@ -856,19 +856,20 @@ def _exec_stash_directive(arg):
     with _message_file(path) as f:
         lines = f.read().splitlines()
     n = len(lines)
-    at = next((i for i, ln in enumerate(lines) if _msg(ln).get("role") == "user" and _stash_directive_arg(_msg(ln).get("content") or "") is not None), None)
+    row = next((ln for ln in lines if _msg(ln).get("role") == "user" and _stash_directive_arg(_msg(ln).get("content") or "") is not None), None)
     p = arg.split() if arg else []
     try:  # the directive leaves in its stash's own rewrite: in flight until then, never replayed after
         if arg == "all" and n > 1:
-            stash_messages({"start": 1, "end": n}, skip=at)
+            stash_messages({"start": 1, "end": n}, skip=row)
         elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-            stash_messages({"start": int(p[0]), "end": int(p[1])}, skip=at)
+            stash_messages({"start": int(p[0]), "end": int(p[1])}, skip=row)
         else:
-            stash_messages({}, skip=at)
+            stash_messages({}, skip=row)
     finally:  # a stash that did not land drops its own directive, and only it
         with _message_file(path) as f:
             current = f.read().splitlines()
-            if at is not None and current[:n] == lines:
+            if row is not None and current[:n] == lines:
+                at = lines.index(row)
                 _rewrite_messages(f, "".join(ln + "\n" for ln in current[:at] + current[at + 1:]))
     life(f"[stash directive] {arg or 'default'}")
 

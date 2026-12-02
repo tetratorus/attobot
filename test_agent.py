@@ -932,6 +932,26 @@ class StashDirectiveTests(unittest.TestCase):
             self.assertEqual([m for m in msgs if "STASH_MESSAGE" in m["content"]], [nxt])
             self.assertIn("2 lines stashed", msgs[0]["content"])
 
+    def test_a_directive_replaced_before_its_stash_reads_the_file_takes_no_other_row_with_it(self):
+        from unittest import mock
+        import agent
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "messages.jsonl"
+            pathlib.Path(d, "blobs").mkdir()
+            rows = [{"role": "assistant", "content": f"step {i} " * 20} for i in range(4)]
+            rows.append({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 2</system-message>"})
+            rows.append({"role": "assistant", "content": "idle"})
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            beat = {"role": "user", "content": "<system-message>[trigger heartbeat] ping</system-message>"}
+            real = agent.stash_messages
+            def replaced_then_stashed(a, skip=None):  # trigger delivery swaps a trigger + idle reply for the next trigger
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows[:4] + [beat]))
+                return real(a, skip=skip)
+            with mock.patch.object(agent, "AGENT_DIR", d), mock.patch.object(agent, "BLOB_DIR", f"{d}/blobs"), mock.patch.object(agent, "life"), \
+                    mock.patch.object(agent, "llm", return_value={"content": "s"}), mock.patch.object(agent, "stash_messages", replaced_then_stashed):
+                agent._exec_stash_directive("1 2")
+            self.assertEqual(json.loads(path.read_text().splitlines()[-1]), beat)
+
 
 class SingleWriterFenceTests(unittest.TestCase):
     def setUp(self):
