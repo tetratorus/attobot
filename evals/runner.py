@@ -226,14 +226,19 @@ def _terminate_proc(proc):
         proc.wait(timeout=3)
 
 
-def _collect_metrics(workspace, telegram, proxy, wall_time_s):
+def _collect_metrics(workspace, telegram, proxy, wall_time_s, seeded_proposals=()):
     agent_dir = workspace / "agent"
     subc_dir = workspace / "subconscious"
     primary_msgs = _read_jsonl(agent_dir / "messages.jsonl")
     subc_msgs = _read_jsonl(subc_dir / "messages.jsonl")
     events = _read_jsonl(agent_dir / "anneal" / "events.jsonl")
     proposals_dir = agent_dir / "anneal" / "proposals"
-    proposals = sorted(proposals_dir.glob("*.json")) if proposals_dir.exists() else []
+    seeded_set = set(seeded_proposals)
+    proposals = (
+        sorted(p for p in proposals_dir.glob("*.json") if p.name not in seeded_set)
+        if proposals_dir.exists()
+        else []
+    )
 
     proxy_summary = proxy.summarize()
     tg_sent = telegram.snapshot_sent()
@@ -375,6 +380,8 @@ def run_arm(
             model=model,
             reasoning_effort=reasoning_effort,
         )
+        pdir = workspace / "agent" / "anneal" / "proposals"
+        seeded_proposals = tuple(p.name for p in pdir.glob("*.json")) if pdir.exists() else ()
 
         env = os.environ.copy()
         for secret_var in ("ATTOBOT_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", api_key_env):
@@ -427,7 +434,7 @@ def run_arm(
         _terminate_proc(proc)
         log_f.close()
 
-        metrics = _collect_metrics(workspace, telegram, proxy, wall_time)
+        metrics = _collect_metrics(workspace, telegram, proxy, wall_time, seeded_proposals=seeded_proposals)
         eval_res = scenario.evaluate(workspace, telegram, proxy)
         result = {
             "ref": ref,
