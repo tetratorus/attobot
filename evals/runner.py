@@ -332,10 +332,10 @@ def run_arm(
     mode="mock",
     api_base="https://api.deepseek.com/v1",
     api_key="",
-    api_key_env="DEEPSEEK_API_KEY",
     model="deepseek-chat",
     reasoning_effort="",
     artifact_dir=None,
+    api_key_env="DEEPSEEK_API_KEY",
 ):
     """Run a single isolated arm (git ref) on a single scenario and return metrics + grading."""
     tmp_root = pathlib.Path(tempfile.mkdtemp(prefix=f"attobot-eval-{scenario.name}-"))

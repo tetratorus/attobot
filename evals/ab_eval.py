@@ -126,11 +126,11 @@ def run_ab_suite(
     mode="mock",
     api_base="https://api.deepseek.com/v1",
     api_key="",
-    api_key_env="DEEPSEEK_API_KEY",
     model="deepseek-chat",
     reasoning_effort="",
     repeats=1,
     out_dir=None,
+    api_key_env="DEEPSEEK_API_KEY",
 ):
     if mode == "live" and not api_key:
         raise ValueError("Live mode requires an API key (set DEEPSEEK_API_KEY or --api-key-env).")
