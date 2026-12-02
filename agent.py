@@ -27,6 +27,7 @@ CFG = { # defaults
     "subconscious_compact_lines": 40,
     "subconscious_compact_chars": 40000,
     "subconscious_max_rounds": 5,
+    "prune_cooldown_s": 300,
 }
 
 _BASH = "/bin/bash" if os.path.exists("/bin/bash") else None

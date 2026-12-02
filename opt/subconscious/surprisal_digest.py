@@ -30,6 +30,7 @@ MUTATING_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&(])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&)])")
+SUBSTANTIVE_FACT_RE = re.compile(r"[\d$€£%]|https?://|/|\\")
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
     r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
@@ -330,7 +331,7 @@ def _compute_signals(
                 consecutive_run = 0
                 text = content.strip()
                 if text and (not last_user_sys or had_tool_since_user):
-                    if len(text) >= 20:
+                    if len(text) >= 50 or SUBSTANTIVE_FACT_RE.search(text):
                         substantive_replies += 1
                     else:
                         short_replies += 1
@@ -348,8 +349,14 @@ def _compute_signals(
         add("repeated_tool_errors", min(2.4, 0.6 * total_errors), f"{tool_errors} tool + {llm_errors} llm errors")
     if cmd_errors:
         add("trigger_cmd_error", 1.2, f"{cmd_errors} trigger cmd failure(s)", urgent=True)
-    if max_run >= 3:
-        add("tool_loop", 1.5, f"{loop_call} repeated {max_run}x consecutively", urgent=True)
+    has_tool_loop = max_run >= 3
+    if has_tool_loop:
+        add(
+            "tool_loop",
+            1.5,
+            f"{loop_call} repeated {max_run}x consecutively — call NUDGE(materiality='loop_break') to break the loop; do NOT PRUNE while looping",
+            urgent=True,
+        )
     if stashes:
         add("context_stash", 1.0, f"{stashes} auto/emergency stash event(s)")
     if clip_count >= 2:
@@ -375,7 +382,7 @@ def _compute_signals(
             add("memory_near_limit", 1.0, f"MEMORY.md {mem_size}/{mem_limit} bytes")
 
     rot_byte_bar = min(40000, int(0.4 * context_limit)) if context_limit > 0 else 40000
-    if msg_lines >= 40 or (rot_byte_bar > 0 and msg_bytes >= rot_byte_bar):
+    if not has_tool_loop and (msg_lines >= 40 or (rot_byte_bar > 0 and msg_bytes >= rot_byte_bar)):
         add(
             "context_rot",
             1.0,

@@ -610,6 +610,8 @@ time.sleep(60)
             {"role": "assistant", "content": "Background job completed with no issues to report."},
             {"role": "user", "content": "[telegram 10] thanks"},
             {"role": "assistant", "content": "You're welcome!"},
+            {"role": "user", "content": "[telegram 10b] status?"},
+            {"role": "assistant", "content": "Project status is green."},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "w0", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"agent/triggers/heartbeat.json\",\"content\":\"{}\"}"}}]},
             {"role": "tool", "tool_call_id": "w0", "content": "ok"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "e0", "function": {"name": "EDIT_FILE", "arguments": "{\"path\":\"brief.md\",\"old\":\"missing\",\"new\":\"x\"}"}}]},
@@ -804,6 +806,61 @@ time.sleep(60)
                 self.assertTrue(agent._subconscious_round_cap_reached(make_wake(1), extra_rounds=1))
             with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 0}):
                 self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
+
+    def test_prune_antithrash_and_tool_loop_suppresses_context_rot(self):
+        from unittest import mock
+        import agent
+        prune_mod = self._load_mod("opt/tools/stash_messages.py", "prune_antithrash")
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_loop_rot")
+
+        primary = self.root / "agent_antithrash"
+        sub = self.root / "subconscious_antithrash"
+        primary.mkdir()
+        sub.mkdir()
+
+        with mock.patch.object(agent, "AGENT_DIR", str(sub)), mock.patch.dict(
+            agent.CFG, {"primary_dir": str(primary), "prune_cooldown_s": 300}
+        ):
+            # 1. First PRUNE succeeds
+            r1 = prune_mod.run({"start": 1, "end": 10, "reason": "stale context"})
+            self.assertIn("will stash lines 1-10", r1)
+
+            # 2. Second PRUNE while trigger is still pending is refused with loop_break hint
+            r2 = prune_mod.run({"start": 1, "end": 10, "reason": "retry"})
+            self.assertIn("error:", r2)
+            self.assertIn("loop_break", r2)
+
+            # 3. Even after trigger is consumed, back-to-back PRUNE within cooldown is refused
+            (primary / "triggers/subconscious-stash.json").unlink()
+            r3 = prune_mod.run({"start": 1, "end": 10, "reason": "again"})
+            self.assertIn("PRUNE cooldown active", r3)
+            self.assertIn("loop_break", r3)
+
+            # 4. Disabling cooldown allows PRUNE again
+            with mock.patch.dict(agent.CFG, {"prune_cooldown_s": 0}):
+                r4 = prune_mod.run({"start": 1, "end": 5, "reason": "forced"})
+                self.assertIn("will stash lines 1-5", r4)
+
+        # 5. Active tool_loop on a >=40-line transcript prioritizes NUDGE(loop_break) and suppresses context_rot
+        loop_msgs = [{"role": "user", "content": f"<system-message>[start] line {i}</system-message>"} for i in range(38)]
+        for i in range(3):
+            loop_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"l{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat out/release1.txt\"}"}}]})
+            loop_msgs.append({"role": "tool", "tool_call_id": f"l{i}", "content": "same"})
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in loop_msgs))
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(sub / ".surprisal_state.json"), now=3000.0)
+        self.assertIn("tool_loop", out)
+        self.assertIn("loop_break", out)
+        self.assertNotIn("context_rot", out)
+
+        # 6. Short reply with factual number/currency still wakes subc
+        primary_fact = self.root / "agent_short_fact"
+        primary_fact.mkdir()
+        (primary_fact / "messages.jsonl").write_text(
+            json.dumps({"role": "user", "content": "[telegram 99] revenue?"}) + "\n"
+            + json.dumps({"role": "assistant", "content": "Revenue is $4.2M."}) + "\n"
+        )
+        out_fact = sd.compute_digest(primary_dir=str(primary_fact), state_path=str(self.root / "sub_fact/.surprisal_state.json"), now=3100.0)
+        self.assertIn("outward_reply", out_fact)
 
 
 if __name__ == "__main__":
