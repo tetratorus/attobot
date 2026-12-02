@@ -6,6 +6,8 @@ Prints nothing and exits 0 when quiet; outputs a compact structured digest when
 surprisal exceeds the adaptive threshold.
 """
 import argparse
+import importlib.util
+import random
 import hashlib
 import json
 import pathlib
@@ -30,7 +32,7 @@ MUTATING_CMD_RE = re.compile(
     re.IGNORECASE,
 )
 STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&(])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&)])")
-SUBSTANTIVE_FACT_RE = re.compile(r"[\d$€£%]|https?://|/|\\")
+CHECKABLE_CLAIM_RE = re.compile(r"[\d$€£%]|https?://|/|\\")
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
     r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
@@ -170,38 +172,6 @@ def _filter_messages(raw_lines, start_line):
     return kept
 
 
-def _adaptive_threshold(events, current_msg_lines, base_threshold, now=None):
-    now = time.time() if now is None else float(now)
-    recent = events[-30:]
-    retractions = sum(1 for e in recent if e.get("kind") == "retraction")
-    nudges = [e for e in recent if e.get("kind") == "nudge"]
-    avg_turns = 0.0
-    if nudges:
-        deltas = []
-        for idx, n in enumerate(nudges):
-            start_l = int(n.get("primary_lines") or 0)
-            if start_l <= 0:
-                continue
-            if idx + 1 < len(nudges):
-                end_l = int(nudges[idx + 1].get("primary_lines") or start_l)
-            else:
-                # Only attribute live turns to a recent nudge; ignore stale nudges so unrelated history can't inflate forever
-                if now - float(n.get("ts") or 0.0) > 1800:
-                    continue
-                end_l = current_msg_lines
-            if end_l >= start_l:
-                deltas.append(min(end_l - start_l, 12))
-        if deltas:
-            avg_turns = sum(deltas) / len(deltas)
-    turn_penalty = min(1.0, max(0.0, (avg_turns - 4.0) * 0.15))
-    retraction_penalty = min(1.5, 0.5 * retractions)
-    return round(base_threshold + retraction_penalty + turn_penalty, 3), {
-        "nudges": len(nudges),
-        "retractions": retractions,
-        "avg_turns_per_nudge": round(avg_turns, 1),
-    }
-
-
 def _tail_turn_state(raw_lines, prev_user_sys=False, prev_had_tool=False):
     user_sys = bool(prev_user_sys)
     had_tool = bool(prev_had_tool)
@@ -237,15 +207,9 @@ def _compute_signals(
     msg_bytes=0,
 ):
     signals = []
-    score = 0.0
-    high_priority = False
 
-    def add(name, weight, detail, urgent=False):
-        nonlocal score, high_priority
-        score += weight
-        if urgent:
-            high_priority = True
-        signals.append((name, round(weight, 2), detail))
+    def add(name, detail):
+        signals.append((name, detail))
 
     tool_errors = 0
     clip_count = 0
@@ -254,8 +218,8 @@ def _compute_signals(
     max_run = 0
     loop_call = ""
     outward_attachments = 0
-    substantive_replies = 0
-    short_replies = 0
+    outward_replies = 0
+    outward_claims = 0
     file_deliverables = []
     pending_deliverables = {}
     peer_mails = 0
@@ -331,10 +295,10 @@ def _compute_signals(
                 consecutive_run = 0
                 text = content.strip()
                 if text and (not last_user_sys or had_tool_since_user):
-                    if len(text) >= 50 or SUBSTANTIVE_FACT_RE.search(text):
-                        substantive_replies += 1
+                    if CHECKABLE_CLAIM_RE.search(text):
+                        outward_claims += 1
                     else:
-                        short_replies += 1
+                        outward_replies += 1
 
     life_filtered = [
         ln for ln in life_lines
@@ -346,21 +310,19 @@ def _compute_signals(
 
     total_errors = tool_errors + llm_errors
     if total_errors >= 2:
-        add("repeated_tool_errors", min(2.4, 0.6 * total_errors), f"{tool_errors} tool + {llm_errors} llm errors")
+        add("repeated_tool_errors", f"{tool_errors} tool + {llm_errors} llm errors")
     if cmd_errors:
-        add("trigger_cmd_error", 1.2, f"{cmd_errors} trigger cmd failure(s)", urgent=True)
+        add("trigger_cmd_error", f"{cmd_errors} trigger cmd failure(s)")
     has_tool_loop = max_run >= 3
     if has_tool_loop:
         add(
             "tool_loop",
-            1.5,
             f"{loop_call} repeated {max_run}x consecutively — call NUDGE(materiality='loop_break') to break the loop; do NOT PRUNE while looping",
-            urgent=True,
         )
     if stashes:
-        add("context_stash", 1.0, f"{stashes} auto/emergency stash event(s)")
+        add("context_stash", f"{stashes} auto/emergency stash event(s)")
     if clip_count >= 2:
-        add("tool_output_clip", 0.5, f"{clip_count} clipped tool outputs")
+        add("tool_output_clip", f"{clip_count} clipped tool outputs")
 
     mem_path = primary / "MEMORY.md"
     cfg_path = primary / "config.json"
@@ -379,31 +341,28 @@ def _compute_signals(
     if mem_path.exists():
         mem_size = mem_path.stat().st_size
         if mem_limit > 0 and mem_size >= 0.85 * mem_limit:
-            add("memory_near_limit", 1.0, f"MEMORY.md {mem_size}/{mem_limit} bytes")
+            add("memory_near_limit", f"MEMORY.md {mem_size}/{mem_limit} bytes")
 
     active_tool_loop = consecutive_run >= 3
     rot_byte_bar = min(40000, int(0.4 * context_limit)) if context_limit > 0 else 40000
     if not active_tool_loop and (msg_lines >= 40 or (rot_byte_bar > 0 and msg_bytes >= rot_byte_bar)):
         add(
             "context_rot",
-            1.0,
             f"messages.jsonl has {msg_lines} lines ({msg_bytes} bytes); prune stale/repetitive spans with PRUNE",
         )
 
     if outward_attachments:
-        add("outward_attachment", 1.2, f"{outward_attachments} SEND_ATTACHMENT call(s)", urgent=True)
+        add("outward_attachment", f"{outward_attachments} SEND_ATTACHMENT call(s)")
     if file_deliverables:
-        add("file_deliverable", 1.0, ", ".join(file_deliverables[:3]))
-    if substantive_replies:
-        add("outward_reply", 0.2 if file_deliverables else 1.0, f"{substantive_replies} substantive outward reply(ies)")
-    elif short_replies:
-        add("outward_reply", 0.2 if file_deliverables else 0.4, f"{short_replies} short outward reply(ies)")
+        add("file_deliverable", ", ".join(file_deliverables[:3]))
+    if outward_claims:
+        add("outward_reply", f"{outward_claims} outward reply(ies) with checkable claims")
+    if outward_replies:
+        add("outward_smalltalk", f"{outward_replies} outward reply(ies) with no checkable claim")
     if peer_mails:
-        add("peer_mail", 0.8, f"{peer_mails} inbound peer mail(s)")
+        add("peer_mail", f"{peer_mails} inbound peer mail(s)")
     if high_stakes:
-        add("high_stakes_action", 1.5, ", ".join(high_stakes[:3]), urgent=True)
-    if len(kept_msgs) >= 15:
-        add("velocity_spike", 1.0, f"{len(kept_msgs)} non-idle messages in slice")
+        add("high_stakes_action", ", ".join(high_stakes[:3]))
 
     saw_tg_after_esc = False
     for _, m in kept_msgs:
@@ -419,18 +378,16 @@ def _compute_signals(
     if saw_tg_after_esc and not pending_escalations:
         new_tg_reply_ts = max(new_tg_reply_ts, now)
     if pending_escalations:
-        add("stale_escalation", 1.5, f"{len(pending_escalations)} pending escalate trigger(s)", urgent=True)
+        add("stale_escalation", f"{len(pending_escalations)} pending escalate trigger(s)")
     else:
         esc_events = [e for e in events if e.get("kind") == "escalate"]
         if esc_events:
             esc_ts = float(esc_events[-1].get("ts") or 0)
             if now - esc_ts >= 600 and esc_ts > now - 7200 and new_tg_reply_ts < esc_ts:
-                add("stale_escalation", 1.2, f"unacknowledged escalation '{esc_events[-1].get('name', '?')}'")
+                add("stale_escalation", f"unacknowledged escalation '{esc_events[-1].get('name', '?')}'")
 
     return (
-        round(score, 3),
         signals,
-        high_priority,
         list(consecutive_call) if consecutive_call else None,
         consecutive_run,
         new_tg_reply_ts,
@@ -447,17 +404,71 @@ def _summarize_msg(ln, m):
     return f"L{ln} {role}: {content[:140]}"
 
 
+ACTION_KINDS = ("nudge", "prune", "escalate", "proposal")
+ERROR_SIGNALS = ("repeated_tool_errors", "trigger_cmd_error", "stale_escalation")
+UNBOUNDED_SIGNALS = ("high_stakes_action",)
+# Author priors enter like owner orders (starting inertia, overturned by evidence): every detector is
+# authored as worth a wake, except a reply with no checkable claim, which is authored as not worth one.
+REST_AUTHORED = ("outward_smalltalk",)
+
+
+def _load_law():
+    here = pathlib.Path(__file__).resolve().parent
+    for cand in (here.parent / "anneal.py", here.parent / "opt" / "anneal.py", pathlib.Path.cwd() / "opt" / "anneal.py"):
+        if cand.exists():
+            spec = importlib.util.spec_from_file_location("_attobot_anneal_law", cand)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    raise ImportError("opt/anneal.py not found")
+
+
+def _assistant_count(rows):
+    return sum(1 for m in rows if isinstance(m, dict) and m.get("role") == "assistant")
+
+
+def _watcher_state(subc_dir):
+    """(assistant turns so far, idle?) for the watcher's own transcript."""
+    path = subc_dir / "messages.jsonl"
+    rows = []
+    if path.exists():
+        for line in path.read_text(errors="replace").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    last = rows[-1] if rows else {}
+    idle = not rows or (last.get("role") == "assistant" and not last.get("tool_calls"))
+    return _assistant_count(rows), idle
+
+
+def _settle(law, ledger, key, op, present, errors_now, active, events, turns_now, primary_turns_now):
+    sig = key.split(":", 1)[1]
+    if op["arm"] == "act":
+        acted = any(e.get("kind") in ACTION_KINDS and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
+        if not acted:
+            return law.ledger_settle(ledger, key, 0.0)
+        spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
+        governed = int(op.get("primary_turns", 0)) + primary_turns_now
+        cost = spent / float(spent + governed) if spent + governed else 0.0
+        return law.ledger_settle(ledger, key, 0.0 if sig in present else 1.0 - cost)
+    if sig in present or errors_now:
+        return law.ledger_settle(ledger, key, 0.0)
+    if active:
+        return law.ledger_settle(ledger, key, 1.0)
+    return None
+
+
 def compute_digest(
     primary_dir="agent",
     state_path="subconscious/.surprisal_state.json",
-    base_threshold=1.0,
-    base_cooldown_s=450,
-    max_cooldown_s=3600,
-    noop_grace_s=180,
     max_digest_chars=4000,
     now=None,
+    rng=None,
 ):
+    """Detect signatures in the primary's new slice, settle last check's occasions, draw wake vs rest per signal."""
     now = time.time() if now is None else float(now)
+    rng = rng or random.Random()
     primary = pathlib.Path(primary_dir)
     state_file = pathlib.Path(state_path)
     state = {}
@@ -482,36 +493,24 @@ def compute_digest(
         state.get("life_tail_hashes"),
     )
     events = _load_events(primary)
+    watcher_turns, watcher_idle = _watcher_state(state_file.parent)
 
-    # Judge previous wake: clear noop_wakes immediately on any action; only increment after grace period
-    last_wake_ts = float(state.get("last_wake_ts", 0.0))
-    last_eval_wake_ts = float(state.get("last_eval_wake_ts", 0.0))
-    noop_wakes = int(state.get("noop_wakes", 0))
-    pending_wake = False
-    if last_wake_ts > 0:
-        acted = any(
-            e.get("kind") in ("nudge", "prune", "escalate", "proposal") and float(e.get("ts") or 0) >= last_wake_ts
-            for e in events
-        )
-        if acted:
-            noop_wakes = 0
-            state["noop_wakes"] = 0
-            state["last_eval_wake_ts"] = last_wake_ts
-        elif last_wake_ts != last_eval_wake_ts:
-            if (now - last_wake_ts) >= noop_grace_s:
-                noop_wakes += 1
-                state["noop_wakes"] = noop_wakes
-                state["last_eval_wake_ts"] = last_wake_ts
-            else:
-                pending_wake = True
+    def save_state(new_state):
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(new_state))
+        tmp.replace(state_file)
+
+    if not watcher_idle:
+        save_state(state)
+        return ""
 
     prev_user_sys = bool(state.get("last_user_sys", False))
     prev_had_tool = bool(state.get("had_tool_since_user", False))
     new_user_sys, new_had_tool = _tail_turn_state(raw_msg_lines, prev_user_sys, prev_had_tool)
     kept_msgs = _filter_messages(raw_msg_lines, start_line)
     current_msg_lines = start_line + len(raw_msg_lines) - 1
-    threshold, nudge_stats = _adaptive_threshold(events, current_msg_lines, base_threshold, now=now)
-    score, signals, high_priority, last_tool_sig, last_tool_run, last_tg_reply_ts = _compute_signals(
+    signals, last_tool_sig, last_tool_run, last_tg_reply_ts = _compute_signals(
         kept_msgs,
         raw_life_lines,
         primary,
@@ -525,14 +524,7 @@ def compute_digest(
         msg_lines=current_msg_lines,
         msg_bytes=new_msg_off,
     )
-
-    def save_state(new_state):
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(new_state))
-        tmp.replace(state_file)
-
-    cursor_update = {
+    state.update({
         "msg_offset": new_msg_off,
         "msg_prefix_hash": new_msg_hash,
         "msg_tail_hashes": new_msg_tails,
@@ -544,74 +536,82 @@ def compute_digest(
         "last_tg_reply_ts": last_tg_reply_ts,
         "last_user_sys": new_user_sys,
         "had_tool_since_user": new_had_tool,
-    }
+    })
 
-    # High-priority signals cannot be silenced by accumulated nudge-cost penalties
-    gate = base_threshold if high_priority else threshold
-    if score < gate:
-        state.update(cursor_update)
-        save_state(state)
-        return ""
+    law = _load_law()
+    ledger_path = primary / "anneal" / "ledger.json"
+    ledger = law.load_ledger(ledger_path)
+    present = {name for name, _ in signals}
+    rows = [m for _, m in kept_msgs]
+    primary_turns = _assistant_count(rows)
+    errors_now = bool(present & set(ERROR_SIGNALS))
+    settled = []
+    for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
+        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), events, watcher_turns, primary_turns)
+        if res is not None:
+            settled.append((key, res))
 
-    cooldown = min(base_cooldown_s * (2 ** noop_wakes), max_cooldown_s) if noop_wakes > 0 else 0
-    in_cooldown = pending_wake or (cooldown > 0 and (now - last_wake_ts) < cooldown)
-    if in_cooldown and not (high_priority or score >= 2.0 * threshold):
-        save_state(state)
-        return ""
-
-    state.update(cursor_update)
-    state["last_wake_ts"] = now
+    woke = []
+    ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns}
+    for name, detail in signals:
+        key = f"wake:{name}"
+        if (ledger.get(key) or {}).get("open"):
+            continue
+        prior = (0.0, law.OWNER_START_INERTIA) if name in REST_AUTHORED else (law.OWNER_START_INERTIA, 0.0)
+        if law.ledger_choose(ledger, key, prior=prior, bounded=name not in UNBOUNDED_SIGNALS, rng=rng, ctx=ctx) == "act":
+            woke.append((name, detail, law.ledger_mean(ledger, key)))
+    law.save_ledger(ledger_path, ledger)
+    for key, res in settled:
+        _log(primary, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
     save_state(state)
+    if not woke:
+        return ""
 
-    sig_names = ", ".join(s[0] for s in signals)
+    budget = max(1, primary_turns)
     out = [
-        f"[surprisal digest] score={score:.2f} threshold={threshold:.2f} noop_wakes={noop_wakes} signals={sig_names}",
+        f"[surprisal digest] budget={budget} signals={', '.join(n for n, _, _ in woke)}",
         f"Transcript: {current_msg_lines} lines ({new_msg_off} bytes)",
+        "Signals (p = posterior that waking on it beats not waking):",
     ]
-    out.append("Signals:")
-    for name, w, detail in signals:
-        out.append(f"- {name} (+{w}): {detail}")
-
+    for name, detail, p in woke:
+        out.append(f"- {name} (p={p:.2f}): {detail}")
     if kept_msgs:
         out.append(f"Delta ({len(kept_msgs)} non-idle msgs, lines {kept_msgs[0][0]}-{kept_msgs[-1][0]}):")
         for ln, m in kept_msgs[-20:]:
             out.append("  " + _summarize_msg(ln, m))
         if len(kept_msgs) > 20:
             out.append(f"  ... ({len(kept_msgs) - 20} earlier non-idle messages omitted)")
-
     kind_counts = {}
     for e in events:
         k = e.get("kind", "other")
         kind_counts[k] = kind_counts.get(k, 0) + 1
-    stats_str = ", ".join(f"{k}={v}" for k, v in sorted(kind_counts.items())) or "none"
-    out.append(
-        f"Recent anneal events: {stats_str} "
-        f"(avg_turns_per_nudge={nudge_stats['avg_turns_per_nudge']})"
-    )
-
+    out.append("Recent anneal events: " + (", ".join(f"{k}={v}" for k, v in sorted(kind_counts.items())) or "none"))
     digest = "\n".join(out)
     if len(digest) > max_digest_chars:
         digest = digest[: max_digest_chars - 24] + "\n... [digest truncated]"
     return digest
 
 
+def _log(primary, kind, data):
+    path = primary / "anneal" / "events.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as f:
+            f.write(json.dumps({"ts": time.time(), "kind": kind, **data}) + "\n")
+    except OSError:
+        pass
+
+
 def main():
     p = argparse.ArgumentParser(description="Deterministic surprisal digest for attobot subconscious.")
     p.add_argument("--primary", default="agent")
     p.add_argument("--state", default="subconscious/.surprisal_state.json")
-    p.add_argument("--base-threshold", type=float, default=1.0)
-    p.add_argument("--base-cooldown", type=int, default=450)
-    p.add_argument("--max-cooldown", type=int, default=3600)
     p.add_argument("--max-digest-chars", type=int, default=4000)
+    # Accepted for older triggers; wake pacing is learned by the ledger, not set by thresholds or cooldowns.
+    for legacy in ("--base-threshold", "--base-cooldown", "--max-cooldown"):
+        p.add_argument(legacy, type=float, default=None, help=argparse.SUPPRESS)
     args = p.parse_args()
-    digest = compute_digest(
-        primary_dir=args.primary,
-        state_path=args.state,
-        base_threshold=args.base_threshold,
-        base_cooldown_s=args.base_cooldown,
-        max_cooldown_s=args.max_cooldown,
-        max_digest_chars=args.max_digest_chars,
-    )
+    digest = compute_digest(primary_dir=args.primary, state_path=args.state, max_digest_chars=args.max_digest_chars)
     if digest:
         sys.stdout.write(digest + "\n")
 

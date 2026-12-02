@@ -10,6 +10,15 @@ import threading
 import time
 import unittest
 
+
+class _MeanDraw:
+    """Deterministic stand-in for the Thompson draw: each arm draws its posterior mean."""
+    def betavariate(self, a, b):
+        return a / (a + b)
+
+
+MEAN_DRAW = _MeanDraw()
+
 ROOT = pathlib.Path(__file__).resolve().parent
 
 
@@ -429,7 +438,7 @@ time.sleep(60)
             {"role": "assistant", "content": "nothing to do"},
         ]
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in quiet_msgs))
-        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0)
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0, rng=MEAN_DRAW)
         self.assertEqual(out, "")
 
         # 2. Identical consecutive tool loop + repeated errors -> compact digest
@@ -444,34 +453,35 @@ time.sleep(60)
         with (primary / "messages.jsonl").open("a") as f:
             for m in noisy_msgs:
                 f.write(json.dumps(m) + "\n")
-        out2 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0)
+        out2 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0, rng=MEAN_DRAW)
         self.assertIn("[surprisal digest]", out2)
         self.assertIn("tool_loop", out2)
         self.assertIn("repeated_tool_errors", out2)
 
-        # 3. No action taken after grace period -> noop_wakes increments -> low-surprisal wake suppressed during cooldown
-        (primary / "MEMORY.md").write_text("a" * 9000)  # memory_near_limit = +1.0 (not urgent, < 2x threshold)
-        out3 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1300.0)
-        self.assertEqual(out3, "")
-        saved = json.loads(state.read_text())
-        self.assertEqual(saved["noop_wakes"], 1)
+        # 3. The watcher took no bounded action on that wake: each woken element settles as a loss (v = 0)
+        (primary / "MEMORY.md").write_text("a" * 9000)
+        out3 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1300.0, rng=MEAN_DRAW)
+        self.assertIn("memory_near_limit", out3)
+        ledger = json.loads((primary / "anneal/ledger.json").read_text())
+        self.assertEqual((ledger["wake:tool_loop"]["act"]["w"], ledger["wake:tool_loop"]["act"]["l"]), (8.0, 1.0))
+        self.assertNotIn("open", ledger["wake:tool_loop"])
 
-        # 4. High-stakes event bypasses cooldown immediately
+        # 4. Unbounded-downside signals never draw the do-nothing arm, however poor their record
+        ledger["wake:high_stakes_action"] = {"act": {"w": 0.0, "l": 100.0, "up": [0.0] * 19, "down": [0.0] * 19},
+                                             "rest": {"w": 100.0, "l": 0.0, "up": [0.0] * 19, "down": [0.0] * 19}}
+        (primary / "anneal/ledger.json").write_text(json.dumps(ledger))
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo rm -rf /tmp/x\"}"}}]}) + "\n")
-        out4 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1310.0)
+        out4 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1310.0, rng=MEAN_DRAW)
         self.assertIn("high_stakes_action", out4)
 
-        # 5. Retractions raise effective threshold (capped), and stale nudges do not silence urgent signals
-        (primary / "anneal").mkdir(exist_ok=True)
-        (primary / "anneal/events.jsonl").write_text(
-            json.dumps({"ts": 100.0, "kind": "nudge", "primary_lines": 5}) + "\n" +
-            json.dumps({"ts": 1320.0, "kind": "retraction"}) + "\n" +
-            json.dumps({"ts": 1325.0, "kind": "retraction"}) + "\n"
-        )
-        thresh, stats = sd._adaptive_threshold(sd._load_events(primary), 500, 1.0, now=5000.0)
-        self.assertEqual(thresh, 2.0)  # +1.0 from 2 retractions, 0 from stale nudge
-        self.assertEqual(stats["retractions"], 2)
+        # 5. A busy watcher is never re-woken mid-wake, and nothing is settled until it is idle
+        sub_msgs = state.parent / "messages.jsonl"
+        sub_msgs.write_text(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "s", "function": {"name": "READ_FILE", "arguments": "{}"}}]}) + "\n")
+        before = (primary / "anneal/ledger.json").read_text()
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1320.0, rng=MEAN_DRAW), "")
+        self.assertEqual((primary / "anneal/ledger.json").read_text(), before)
+        sub_msgs.unlink()
 
     def test_surprisal_digest_handles_rewrites_slow_loops_and_late_actions(self):
         sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_edge")
@@ -484,21 +494,21 @@ time.sleep(60)
         idle_t = {"role": "user", "content": "<system-message>[trigger heartbeat] " + ("x" * 200) + "</system-message>"}
         idle_r = {"role": "assistant", "content": "idle reply " + ("y" * 200)}
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in (m1, idle_t, idle_r)))
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0, rng=MEAN_DRAW), "")
 
         # Rewrite replaces idle pair with shorter high-stakes tool call, then grows past old offset
         hs = {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo id\"}"}}]}
         pad = {"role": "tool", "tool_call_id": "1", "content": "uid=0 " + ("z" * 500)}
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in (m1, hs, pad)))
-        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0, rng=MEAN_DRAW)
         self.assertIn("high_stakes_action", out)
 
         # 2. Late action arriving after a scan clears noop_wakes instead of staying stuck
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0, rng=MEAN_DRAW), "")
         self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)  # within grace period
         (primary / "anneal").mkdir(exist_ok=True)
         (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1110.0, "kind": "nudge", "primary_lines": 3}) + "\n")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0, rng=MEAN_DRAW), "")
         self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)
 
         # 3. Slow tool loop spanning 3 separate scans is detected via persisted last_tool_sig/run
@@ -506,7 +516,7 @@ time.sleep(60)
         for step, ts in enumerate((1500.0, 1560.0, 1620.0), 1):
             with (primary / "messages.jsonl").open("a") as f:
                 f.write(json.dumps(poll) + "\n")
-            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts, rng=MEAN_DRAW)
             if step < 3:
                 self.assertEqual(res, "")
             else:
@@ -519,14 +529,15 @@ time.sleep(60)
         state = self.root / "sub_mem/.surprisal_state.json"
         (primary / "MEMORY.md").write_text("m" * 9000)
 
-        # First scan wakes on memory_near_limit
-        self.assertIn("memory_near_limit", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0))
-        # Scans during the no-op grace period must not re-wake or reset last_wake_ts
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0), "")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
-        # Once grace period passes with no action, noop_wakes increments and cooldown suppresses further wakes
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1180.0), "")
-        self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
+        # Every no-op wake settles as a loss; the do-nothing arm wins once the author prior is spent,
+        # and its own failure (the alert persists) hands the draw back: both arms keep being tested.
+        wakes = [bool(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0 + 60 * i, rng=MEAN_DRAW)) for i in range(14)]
+        self.assertTrue(all(wakes[:9]))
+        self.assertIn(False, wakes[9:])
+        self.assertIn(True, wakes[10:])
+        ledger = json.loads((primary / "anneal/ledger.json").read_text())["wake:memory_near_limit"]
+        self.assertGreater(ledger["rest"]["l"], 0.0)
+        self.assertGreater(ledger["act"]["l"], 8.0)
 
     def test_surprisal_digest_resets_tool_streak_between_requests(self):
         sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_reset")
@@ -545,7 +556,7 @@ time.sleep(60)
             with (primary / "messages.jsonl").open("a") as f:
                 for m in turn:
                     f.write(json.dumps(m) + "\n")
-            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts, rng=MEAN_DRAW)
             self.assertNotIn("tool_loop", res)
 
         # Background tool completions ([bg ...]) between identical calls must NOT reset the loop streak
@@ -558,7 +569,7 @@ time.sleep(60)
             with (primary / "messages.jsonl").open("a") as f:
                 for m in step_msgs:
                     f.write(json.dumps(m) + "\n")
-            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts, rng=MEAN_DRAW)
             if i < 3:
                 self.assertEqual(res, "")
             else:
@@ -574,15 +585,15 @@ time.sleep(60)
         # Escalation at t=1000, operator replies via Telegram at t=1100
         (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1000.0, "kind": "escalate", "name": "runway"}) + "\n")
         (primary / "messages.jsonl").write_text(json.dumps({"role": "user", "content": "<system-message>[telegram 1] topped up</system-message>"}) + "\n")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0, rng=MEAN_DRAW), "")
 
         # Later idle scan (>600s after escalation) must still treat it as acknowledged
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1700.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1700.0, rng=MEAN_DRAW), "")
 
         # A newer escalation without a subsequent Telegram reply does trigger stale_escalation
         with (primary / "anneal/events.jsonl").open("a") as f:
             f.write(json.dumps({"ts": 2000.0, "kind": "escalate", "name": "runway2"}) + "\n")
-        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2700.0))
+        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2700.0, rng=MEAN_DRAW))
 
         # A Telegram message preceding an escalation in the same scan must NOT acknowledge the later escalation
         with (primary / "messages.jsonl").open("a") as f:
@@ -590,8 +601,8 @@ time.sleep(60)
             f.write(json.dumps({"role": "user", "content": "<system-message>[trigger escalate-runway3] alert</system-message>"}) + "\n")
         with (primary / "anneal/events.jsonl").open("a") as f:
             f.write(json.dumps({"ts": 3020.0, "kind": "escalate", "name": "runway3"}) + "\n")
-        sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3060.0)
-        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3700.0))
+        sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3060.0, rng=MEAN_DRAW)
+        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3700.0, rng=MEAN_DRAW))
 
     def test_surprisal_digest_quiet_idle_vs_outward_deliverables(self):
         sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_outward")
@@ -618,40 +629,40 @@ time.sleep(60)
             {"role": "tool", "tool_call_id": "e0", "content": "error: OLD not found in brief.md"},
         ]
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in idle_msgs))
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0, rng=MEAN_DRAW), "")
 
         # 1b. Heartbeat trigger and its long tool-free reply landing in separate scans must still stay silent
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "user", "content": "<system-message>[trigger heartbeat] check</system-message>"}) + "\n")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1020.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1020.0, rng=MEAN_DRAW), "")
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "Checked everything on heartbeat and nothing needs attention."}) + "\n")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1040.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1040.0, rng=MEAN_DRAW), "")
 
         # 2. Quiet substantive outward reply (no errors/loops) wakes subc with outward_reply
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "user", "content": "[telegram 11] What is our enterprise price?"}) + "\n")
             f.write(json.dumps({"role": "assistant", "content": "Our enterprise tier is $99/month with unlimited seats."}) + "\n")
-        out_reply = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        out_reply = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0, rng=MEAN_DRAW)
         self.assertIn("[surprisal digest]", out_reply)
         self.assertIn("outward_reply", out_reply)
 
-        # 3. If subc does not act on that wake, grace period + no-op backoff suppress routine follow-up wakes,
-        #    even when a file write and confirmation reply land in the same scan
+        # 3. The unacted wake settles as a loss for outward_reply only; file_deliverable is its own element
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "user", "content": "[telegram 12] Write a quick note"}) + "\n")
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "w_cd", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"note.md\",\"content\":\"hi\"}"}}]}) + "\n")
             f.write(json.dumps({"role": "tool", "tool_call_id": "w_cd", "content": "wrote note.md"}) + "\n")
             f.write(json.dumps({"role": "assistant", "content": "Wrote note.md for you, let me know if you need anything else."}) + "\n")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1250.0), "")
-        self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
+        out_note = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0, rng=MEAN_DRAW)
+        self.assertIn("file_deliverable", out_note)
+        reply = json.loads((primary / "anneal/ledger.json").read_text())["wake:outward_reply"]["act"]
+        self.assertEqual((reply["w"], reply["l"]), (8.0, 1.0))
 
-        # 4. Quiet WRITE_FILE deliverable (e.g., report.md) wakes subc with file_deliverable once out of cooldown
+        # 4. Quiet WRITE_FILE deliverable (e.g., report.md) keeps waking subc while its record pays
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"/tmp/eval/report.md\",\"content\":\"# Report\"}"}}]}) + "\n")
             f.write(json.dumps({"role": "tool", "tool_call_id": "w1", "content": "ok"}) + "\n")
-        out_file = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2500.0)
+        out_file = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2500.0, rng=MEAN_DRAW)
         self.assertIn("[surprisal digest]", out_file)
         self.assertIn("file_deliverable", out_file)
         self.assertIn("/tmp/eval/report.md", out_file)
@@ -662,7 +673,7 @@ time.sleep(60)
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "function": {"name": "EDIT_FILE", "arguments": "{\"path\":\"brief.md\",\"old\":\"a\",\"new\":\"b\"}"}}]}) + "\n")
             f.write(json.dumps({"role": "tool", "tool_call_id": "e1", "content": "ok"}) + "\n")
-        out_edit = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2600.0)
+        out_edit = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2600.0, rng=MEAN_DRAW)
         self.assertIn("[surprisal digest]", out_edit)
         self.assertIn("file_deliverable", out_edit)
         self.assertIn("brief.md", out_edit)
@@ -724,20 +735,20 @@ time.sleep(60)
             {"role": "tool", "tool_call_id": "r7", "content": "soul"},
         ]
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in ro_msgs))
-        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0, rng=MEAN_DRAW), "")
 
         # 2. Mutating SOUL.md / config.json via BASH redirection or sed -e ... -i triggers high_stakes_action
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"echo x >> agent/SOUL.md\"}"}}]}) + "\n")
             f.write(json.dumps({"role": "tool", "tool_call_id": "m1", "content": "ok"}) + "\n")
-        out_mut = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        out_mut = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0, rng=MEAN_DRAW)
         self.assertIn("high_stakes_action", out_mut)
         self.assertIn("Transcript:", out_mut)
 
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "m2", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sed -e 's/a/b/' -i agent/config.json\"}"}}]}) + "\n")
             f.write(json.dumps({"role": "tool", "tool_call_id": "m2", "content": "ok"}) + "\n")
-        out_sed = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0)
+        out_sed = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0, rng=MEAN_DRAW)
         self.assertIn("high_stakes_action", out_sed)
 
         # 3. Transcript rot pressure (>= 40 lines or >= 40% of context_tokens budget) wakes subc with context_rot
@@ -746,7 +757,7 @@ time.sleep(60)
         state_rot = self.root / "sub_rot/.surprisal_state.json"
         rot_msgs = [{"role": "user", "content": f"<system-message>[start] line {i}</system-message>"} for i in range(42)]
         (primary_rot / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in rot_msgs))
-        out_rot = sd.compute_digest(primary_dir=str(primary_rot), state_path=str(state_rot), now=2000.0)
+        out_rot = sd.compute_digest(primary_dir=str(primary_rot), state_path=str(state_rot), now=2000.0, rng=MEAN_DRAW)
         self.assertIn("context_rot", out_rot)
         self.assertIn("Transcript: 42 lines", out_rot)
 
@@ -755,7 +766,7 @@ time.sleep(60)
         primary_small.mkdir()
         (primary_small / "config.json").write_text(json.dumps({"context_tokens": 500}))
         (primary_small / "messages.jsonl").write_text("".join(json.dumps({"role": "user", "content": "x" * 200}) + "\n" for _ in range(5)))
-        out_small = sd.compute_digest(primary_dir=str(primary_small), state_path=str(self.root / "sub_rot_small/.surprisal_state.json"), now=2100.0)
+        out_small = sd.compute_digest(primary_dir=str(primary_small), state_path=str(self.root / "sub_rot_small/.surprisal_state.json"), now=2100.0, rng=MEAN_DRAW)
         self.assertIn("context_rot", out_small)
 
     def test_subconscious_per_wake_round_cap(self):
@@ -773,39 +784,32 @@ time.sleep(60)
                 msgs.append({"role": "tool", "tool_call_id": f"t{i}", "content": "ok"})
             return msgs
 
-        msgs_4 = make_wake(4)
-        msgs_5 = make_wake(5)
-        self.assertEqual(agent._wake_tool_rounds(msgs_4), 4)
-        self.assertEqual(agent._wake_tool_rounds(msgs_5), 5)
+        def with_budget(msgs, n):
+            return [{"role": "user", "content": f"<system-message>[surprisal digest] budget={n} signals=x</system-message>"}] + msgs[1:]
 
-        # Background [bg ...] completion does NOT reset the wake round counter
+        msgs_4 = make_wake(4)
+        self.assertEqual(agent._wake_tool_rounds(msgs_4), 4)
         msgs_with_bg = msgs_4 + [{"role": "user", "content": "<system-message>[bg t3] finished</system-message>"}]
         self.assertEqual(agent._wake_tool_rounds(msgs_with_bg), 4)
 
-        # Primary is never capped
         with mock.patch.object(agent, "AGENT_DIR", str(primary)):
-            self.assertFalse(agent._subconscious_round_cap_reached(msgs_5))
-            self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
+            self.assertFalse(agent._subconscious_round_cap_reached(with_budget(msgs_4, 1), extra_rounds=1))
 
-        # Subconscious caps at subconscious_max_rounds (default 5) and resets on new user digest
         with mock.patch.object(agent, "AGENT_DIR", str(sub)):
-            self.assertFalse(agent._subconscious_round_cap_reached(msgs_4))
-            self.assertTrue(agent._subconscious_round_cap_reached(msgs_4, extra_rounds=1))
-            self.assertTrue(agent._subconscious_round_cap_reached(msgs_5))
-
-            # New wake resets count to 0
-            msgs_next = msgs_5 + [
-                {"role": "assistant", "content": "[wake round cap (5) reached; waiting for next digest]"},
-                {"role": "user", "content": "<system-message>[surprisal digest] next</system-message>"},
+            # The digest's budget (primary turns governed) is the cap; no budget means one round
+            self.assertEqual(agent._wake_budget(with_budget(msgs_4, 5)), 5)
+            self.assertFalse(agent._subconscious_round_cap_reached(with_budget(msgs_4, 5)))
+            self.assertTrue(agent._subconscious_round_cap_reached(with_budget(msgs_4, 5), extra_rounds=1))
+            self.assertTrue(agent._subconscious_round_cap_reached(with_budget(make_wake(2), 2)))
+            self.assertEqual(agent._wake_budget(make_wake(0)), 1)
+            self.assertTrue(agent._subconscious_round_cap_reached(make_wake(0), extra_rounds=1))
+            # A new digest starts a new wake
+            msgs_next = with_budget(msgs_4, 4) + [
+                {"role": "assistant", "content": "[wake budget (4 rounds) spent; waiting for next digest]"},
+                {"role": "user", "content": "<system-message>[surprisal digest] budget=3 signals=y</system-message>"},
             ]
             self.assertEqual(agent._wake_tool_rounds(msgs_next), 0)
             self.assertFalse(agent._subconscious_round_cap_reached(msgs_next))
-
-            # Configurable cap (and 0 disables)
-            with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 2}):
-                self.assertTrue(agent._subconscious_round_cap_reached(make_wake(1), extra_rounds=1))
-            with mock.patch.dict(agent.CFG, {"subconscious_max_rounds": 0}):
-                self.assertFalse(agent._subconscious_round_cap_reached(msgs_5, extra_rounds=1))
 
     def test_prune_antithrash_and_tool_loop_suppresses_context_rot(self):
         from unittest import mock
@@ -819,7 +823,7 @@ time.sleep(60)
         sub.mkdir()
 
         with mock.patch.object(agent, "AGENT_DIR", str(sub)), mock.patch.dict(
-            agent.CFG, {"primary_dir": str(primary), "prune_cooldown_s": 300}
+            agent.CFG, {"primary_dir": str(primary)}
         ):
             # 1. First PRUNE succeeds
             r1 = prune_mod.run({"start": 1, "end": 10, "reason": "stale context"})
@@ -830,24 +834,13 @@ time.sleep(60)
             self.assertIn("error:", r2)
             self.assertIn("loop_break", r2)
 
-            # 3. Even after trigger is consumed, back-to-back PRUNE within cooldown is refused
-            (primary / "triggers/subconscious-stash.json").unlink()
-            r3 = prune_mod.run({"start": 1, "end": 10, "reason": "again"})
-            self.assertIn("PRUNE cooldown active", r3)
-            self.assertIn("loop_break", r3)
-
-            # 4. Disabling cooldown allows PRUNE again
-            with mock.patch.dict(agent.CFG, {"prune_cooldown_s": 0}):
-                r4 = prune_mod.run({"start": 1, "end": 5, "reason": "forced"})
-                self.assertIn("will stash lines 1-5", r4)
-
         # 5. Active tool_loop on a >=40-line transcript prioritizes NUDGE(loop_break) and suppresses context_rot
         loop_msgs = [{"role": "user", "content": f"<system-message>[start] line {i}</system-message>"} for i in range(38)]
         for i in range(3):
             loop_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"l{i}", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat out/release1.txt\"}"}}]})
             loop_msgs.append({"role": "tool", "tool_call_id": f"l{i}", "content": "same"})
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in loop_msgs))
-        out = sd.compute_digest(primary_dir=str(primary), state_path=str(sub / ".surprisal_state.json"), now=3000.0)
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(sub / ".surprisal_state.json"), now=3000.0, rng=MEAN_DRAW)
         self.assertIn("tool_loop", out)
         self.assertIn("loop_break", out)
         self.assertNotIn("context_rot", out)
@@ -859,7 +852,7 @@ time.sleep(60)
             json.dumps({"role": "user", "content": "[telegram 99] revenue?"}) + "\n"
             + json.dumps({"role": "assistant", "content": "Revenue is $4.2M."}) + "\n"
         )
-        out_fact = sd.compute_digest(primary_dir=str(primary_fact), state_path=str(self.root / "sub_fact/.surprisal_state.json"), now=3100.0)
+        out_fact = sd.compute_digest(primary_dir=str(primary_fact), state_path=str(self.root / "sub_fact/.surprisal_state.json"), now=3100.0, rng=MEAN_DRAW)
         self.assertIn("outward_reply", out_fact)
 
         # 7. loop_break nudge flushes immediately after a tool result during an active tool loop,

@@ -24,24 +24,6 @@ PARAMETERS = {
 }
 
 
-def _last_prune_ts(primary):
-    ev_path = primary / "anneal" / "events.jsonl"
-    if not ev_path.exists():
-        return 0.0
-    last_ts = 0.0
-    try:
-        for line in ev_path.read_text(errors="replace").splitlines()[-50:]:
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            if isinstance(ev, dict) and ev.get("kind") == "prune":
-                last_ts = max(last_ts, float(ev.get("ts") or 0.0))
-    except Exception:
-        return 0.0
-    return last_ts
-
-
 def run(args):
     import agent
     start, end = int(args["start"]), int(args["end"])
@@ -59,16 +41,6 @@ def run(args):
             "error: a PRUNE trigger is already pending for the primary; do not thrash PRUNE — "
             "if the primary is stuck in a tool loop, call NUDGE(materiality='loop_break') instead"
         )
-    cooldown = int(agent.CFG.get("prune_cooldown_s", 300))
-    if cooldown > 0:
-        last_ts = _last_prune_ts(primary)
-        remaining = int(cooldown - (time.time() - last_ts))
-        if last_ts > 0 and remaining > 0:
-            return (
-                f"error: PRUNE cooldown active ({remaining}s remaining since last prune); "
-                "do not repeatedly prune a looping primary — if the primary is stuck in a loop, "
-                "call NUDGE(materiality='loop_break') instead"
-            )
     spec = {"message": f"STASH_MESSAGE: {start} {end}", "next": 0}
     tdir.mkdir(parents=True, exist_ok=True)
     trigger_path.write_text(json.dumps(spec))

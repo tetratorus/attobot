@@ -26,8 +26,6 @@ CFG = { # defaults
     "tool_output_limit": 5000,
     "subconscious_compact_lines": 40,
     "subconscious_compact_chars": 40000,
-    "subconscious_max_rounds": 5,
-    "prune_cooldown_s": 300,
 }
 
 _BASH = "/bin/bash" if os.path.exists("/bin/bash") else None
@@ -850,7 +848,7 @@ def fatal(message):
     sys.exit(78)
 
 
-def _wake_tool_rounds(messages):
+def _wake_tail(messages):
     i = next(
         (
             i for i, m in reversed(list(enumerate(messages)))
@@ -858,15 +856,24 @@ def _wake_tool_rounds(messages):
         ),
         None,
     )
-    tail = messages[i + 1:] if i is not None else messages
-    return sum(1 for m in tail if m.get("role") == "assistant" and m.get("tool_calls"))
+    return (messages[i] if i is not None else None), (messages[i + 1:] if i is not None else messages)
+
+
+def _wake_tool_rounds(messages):
+    return sum(1 for m in _wake_tail(messages)[1] if m.get("role") == "assistant" and m.get("tool_calls"))
+
+
+def _wake_budget(messages):
+    """Cost parity: a wake may spend as many model rounds as the primary spent in the slice that woke it."""
+    head = _wake_tail(messages)[0]
+    found = re.search(r"\bbudget=(\d+)", _unwrap_sys_msg((head or {}).get("content") or ""))
+    return max(1, int(found.group(1))) if found else 1
 
 
 def _subconscious_round_cap_reached(messages, extra_rounds=0):
     if not _is_subconscious():
         return False
-    cap = int(CFG.get("subconscious_max_rounds", 5))
-    return cap > 0 and (_wake_tool_rounds(messages) + extra_rounds) >= cap
+    return (_wake_tool_rounds(messages) + extra_rounds) >= _wake_budget(messages)
 
 
 def _init_startup_state():
@@ -959,11 +966,11 @@ def main():
 
         system, life_tail, messages = build_system(), life_block(), load_messages()
         if _subconscious_round_cap_reached(messages):
-            cap = int(CFG.get("subconscious_max_rounds", 5))
+            cap = _wake_budget(messages)
             if not messages or messages[-1].get("role") != "assistant" or messages[-1].get("tool_calls"):
-                append_msg({"role": "assistant", "content": f"[wake round cap ({cap}) reached; waiting for next digest]"}, agent_dir=AGENT_DIR)
-            life(f"[subconscious_round_cap] reached {cap} tool rounds in one wake")
-            _log_anneal_event("subconscious_round_cap", {"max_rounds": cap})
+                append_msg({"role": "assistant", "content": f"[wake budget ({cap} rounds) spent; waiting for next digest]"}, agent_dir=AGENT_DIR)
+            life(f"[subconscious_round_cap] wake spent its budget of {cap} rounds")
+            _log_anneal_event("subconscious_round_cap", {"budget": cap})
             owe_turn = False
             last_hash = file_hash()
             _flush_trigger_over_idle()
@@ -1019,11 +1026,11 @@ def main():
                     _log_anneal_event("tool_error", {"error_type": name, "error": str(e)[:300]})
                 tool_results.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
             if _subconscious_round_cap_reached(messages, extra_rounds=1):
-                cap = int(CFG.get("subconscious_max_rounds", 5))
-                cap_msg = {"role": "assistant", "content": f"[wake round cap ({cap}) reached; waiting for next digest]"}
+                cap = _wake_budget(messages)
+                cap_msg = {"role": "assistant", "content": f"[wake budget ({cap} rounds) spent; waiting for next digest]"}
                 append_msg([assistant] + tool_results + [cap_msg])
-                life(f"[subconscious_round_cap] reached {cap} tool rounds in one wake")
-                _log_anneal_event("subconscious_round_cap", {"max_rounds": cap})
+                life(f"[subconscious_round_cap] wake spent its budget of {cap} rounds")
+                _log_anneal_event("subconscious_round_cap", {"budget": cap})
                 owe_turn = False
             else:
                 append_msg([assistant] + tool_results)

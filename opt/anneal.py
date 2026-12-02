@@ -5,7 +5,7 @@ Owns agent/anneal/units.json, agent/anneal/edits.json, and clean rendered agent/
 Consumes agent/anneal/proposals/*.json and agent/anneal/events.jsonl under an exclusive lock.
 Pure antifragile local physics: no fixed calendar windows, quotas, cutoffs, or lifetimes.
 """
-import fcntl, hashlib, json, math, pathlib, re, sys, time
+import fcntl, hashlib, json, math, pathlib, random, re, sys, time
 
 LAMBDAS = tuple(i / 20.0 for i in range(1, 20))
 REGIME_D = {"D": 1, "P": 3, "F": 8, "E": 8}
@@ -409,3 +409,64 @@ def run_pass(agent_dir, memory_limit=10000):
 if __name__ == "__main__":
     print(json.dumps(run_pass(sys.argv[1] if len(sys.argv) > 1 else "agent",
                               memory_limit=int(sys.argv[2]) if len(sys.argv) > 2 else 10000)))
+
+
+# One ledger for every element against its standing do-nothing reverse (see unified-annealing law):
+# run each occasion with the probability the element beats its absence (Thompson heat bath),
+# settle on external outcome net of cost, reheat when a Shiryaev-Roberts detector crosses A(1 + n).
+
+def _arm(w=0.0, l=0.0):
+    return {"w": float(w), "l": float(l), "up": [0.0] * len(LAMBDAS), "down": [0.0] * len(LAMBDAS)}
+
+
+def load_ledger(path):
+    try:
+        data = json.loads(pathlib.Path(path).read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ledger(path, ledger):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(ledger))
+    tmp.replace(path)
+
+
+def _element(ledger, key, prior):
+    act_prior, rest_prior = prior if isinstance(prior, (tuple, list)) else (prior, 0.0)
+    return ledger.setdefault(key, {"act": _arm(w=act_prior), "rest": _arm(w=rest_prior)})
+
+
+def ledger_mean(ledger, key, arm="act", prior=OWNER_START_INERTIA):
+    a = _element(ledger, key, prior)[arm]
+    return (1.0 + a["w"]) / (2.0 + a["w"] + a["l"])
+
+
+def ledger_choose(ledger, key, prior=OWNER_START_INERTIA, bounded=True, rng=random, ctx=None):
+    el = _element(ledger, key, prior)
+    arm = "act"
+    if bounded:
+        act, rest = el["act"], el["rest"]
+        if rng.betavariate(1.0 + rest["w"], 1.0 + rest["l"]) > rng.betavariate(1.0 + act["w"], 1.0 + act["l"]):
+            arm = "rest"
+    el["open"] = {"arm": arm, **(ctx or {})}
+    return arm
+
+
+def ledger_settle(ledger, key, v):
+    el = ledger.get(key) or {}
+    op = el.pop("open", None)
+    if not op:
+        return None
+    a = el[op["arm"]]
+    v = max(0.0, min(1.0, float(v)))
+    p = (1.0 + a["w"]) / (2.0 + a["w"] + a["l"])
+    heat = max(_sr_update(a["up"], v - p), _sr_update(a["down"], p - v))
+    a["w"] += v
+    a["l"] += 1.0 - v
+    if heat >= REGIME_A["F"] * (1.0 + a["w"] + a["l"]):
+        a.update(_arm(v, 1.0 - v))
+    return {**op, "v": round(v, 3)}
