@@ -593,6 +593,65 @@ time.sleep(60)
         sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3060.0)
         self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=3700.0))
 
+    def test_surprisal_digest_quiet_idle_vs_outward_deliverables(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_outward")
+        primary = self.root / "agent_outward"
+        primary.mkdir()
+        state = self.root / "sub_outward/.surprisal_state.json"
+
+        # 1. Quiet/idle activity stays completely silent: heartbeats, self-echoes, [bg ...] private ack,
+        #    short trivial reply, and internal runtime file write (triggers/)
+        idle_msgs = [
+            {"role": "user", "content": "<system-message>[trigger heartbeat] ping</system-message>"},
+            {"role": "assistant", "content": "Nothing to report on this quiet heartbeat check."},
+            {"role": "user", "content": "<system-message>[trigger subconscious-note] fyi</system-message>"},
+            {"role": "assistant", "content": "Acknowledged, keeping this in mind going forward."},
+            {"role": "user", "content": "<system-message>[bg deadbeef done, tc:1] ok</system-message>"},
+            {"role": "assistant", "content": "Background job completed with no issues to report."},
+            {"role": "user", "content": "[telegram 10] thanks"},
+            {"role": "assistant", "content": "You're welcome!"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "w0", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"agent/triggers/heartbeat.json\",\"content\":\"{}\"}"}}]},
+            {"role": "tool", "tool_call_id": "w0", "content": "ok"},
+        ]
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in idle_msgs))
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+
+        # 2. Quiet substantive outward reply (no errors/loops) wakes subc with outward_reply
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "[telegram 11] What is our enterprise price?"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "Our enterprise tier is $99/month with unlimited seats."}) + "\n")
+        out_reply = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        self.assertIn("[surprisal digest]", out_reply)
+        self.assertIn("outward_reply", out_reply)
+
+        # 3. If subc does not act on that wake, grace period + no-op backoff suppress routine follow-up wakes
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "user", "content": "[telegram 12] Sounds good"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "Happy to help, let me know if you need anything else."}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1250.0), "")
+        self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)
+
+        # 4. Quiet WRITE_FILE deliverable (e.g., report.md) wakes subc with file_deliverable once out of cooldown
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"/tmp/eval/report.md\",\"content\":\"# Report\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "w1", "content": "ok"}) + "\n")
+        out_file = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2500.0)
+        self.assertIn("[surprisal digest]", out_file)
+        self.assertIn("file_deliverable", out_file)
+        self.assertIn("/tmp/eval/report.md", out_file)
+
+        # 5. Quiet EDIT_FILE deliverable wakes subc after subc acted on the prior wake
+        (primary / "anneal").mkdir(exist_ok=True)
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 2510.0, "kind": "proposal"}) + "\n")
+        with (primary / "messages.jsonl").open("a") as f:
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "e1", "function": {"name": "EDIT_FILE", "arguments": "{\"path\":\"brief.md\",\"old\":\"a\",\"new\":\"b\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "e1", "content": "ok"}) + "\n")
+        out_edit = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2600.0)
+        self.assertIn("[surprisal digest]", out_edit)
+        self.assertIn("file_deliverable", out_edit)
+        self.assertIn("brief.md", out_edit)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,9 @@ HIGH_STAKES_RE = re.compile(
     r"\b(?:sudo|chmod|chown|billing|invoice|payment)\b|config\.json|SOUL\.md|rm\s+-rf|git\s+push",
     re.IGNORECASE,
 )
+INTERNAL_PATH_RE = re.compile(
+    r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
+)
 
 
 def _unwrap(content):
@@ -179,7 +182,9 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
     max_run = 0
     loop_call = ""
     outward_attachments = 0
-    outward_replies = 0
+    substantive_replies = 0
+    short_replies = 0
+    file_deliverables = []
     peer_mails = 0
     high_stakes = []
 
@@ -224,13 +229,26 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
                         loop_call = tname
                     if tname.upper() == "SEND_ATTACHMENT":
                         outward_attachments += 1
+                    if tname.upper() in ("WRITE_FILE", "EDIT_FILE"):
+                        try:
+                            fpath = str(json.loads(targs).get("path") or "")
+                        except Exception:
+                            fpath = ""
+                        if fpath and not INTERNAL_PATH_RE.search(fpath):
+                            file_deliverables.append(f"{tname}({fpath})")
+                        elif not fpath:
+                            file_deliverables.append(f"{tname}({targs[:60]})")
                     if HIGH_STAKES_RE.search(targs):
                         high_stakes.append(f"{tname}({targs[:60]})")
             else:
                 consecutive_call = None
                 consecutive_run = 0
-                if content.strip() and (not last_user_sys or had_tool_since_user):
-                    outward_replies += 1
+                text = content.strip()
+                if text and (not last_user_sys or had_tool_since_user):
+                    if len(text) >= 20:
+                        substantive_replies += 1
+                    else:
+                        short_replies += 1
 
     life_filtered = [
         ln for ln in life_lines
@@ -267,8 +285,12 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
 
     if outward_attachments:
         add("outward_attachment", 1.2, f"{outward_attachments} SEND_ATTACHMENT call(s)", urgent=True)
-    if outward_replies:
-        add("outward_reply", 0.4, f"{outward_replies} assistant reply(ies)")
+    if file_deliverables:
+        add("file_deliverable", 1.0, ", ".join(file_deliverables[:3]))
+    if substantive_replies:
+        add("outward_reply", 1.0, f"{substantive_replies} substantive outward reply(ies)")
+    elif short_replies:
+        add("outward_reply", 0.4, f"{short_replies} short outward reply(ies)")
     if peer_mails:
         add("peer_mail", 0.8, f"{peer_mails} inbound peer mail(s)")
     if high_stakes:
