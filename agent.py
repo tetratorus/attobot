@@ -367,11 +367,12 @@ def _copy_targets(name, words, at):  # cp/mv/install/ln write dest and, inside i
         for m in found:
             names = (os.listdir(m) if os.path.isdir(m) else []) if into else [os.path.basename(m.rstrip("/"))]
             out += [glob.escape(os.path.join(d, n)) for n in names]
-    return out + ([glob.escape(m) for m in found] if name == "mv" else [])
+    links = name == "ln" or (name == "cp" and any(w in ("--link", "--symbolic-link") or (w[:1] == "-" and w[1:2] != "-" and {"l", "s"} & set(w[1:])) for w in words))
+    return out + ([glob.escape(m) for m in found] if name == "mv" or links else [])  # moving or linking protected state is writing it
 
 def _bash_fenced(cmd):  # lightweight, fail-closed: redirect targets and the file operands of common writers, resolved against every dir a `cd` may have left the shell in
     targets, cwds = [], {os.getcwd()}
-    at = lambda w: [os.path.normpath(os.path.join(c, os.path.expandvars(os.path.expanduser(w)))) for c in cwds]
+    at = lambda w: [os.path.join(c, os.path.expandvars(os.path.expanduser(w))) for c in cwds]
     for line in cmd.splitlines():
         try:
             lex = shlex.shlex(line, posix=True, punctuation_chars=True)
