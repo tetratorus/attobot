@@ -695,7 +695,7 @@ def life_block():
 
 def _x():  # non-core machinery lives in opt/hooks.py, outside this prompt
     m = sys.modules.get("_attobot_hooks") or sys.modules.setdefault("_attobot_hooks", _load_module("_attobot_hooks", pathlib.Path(__file__).resolve().parent / "opt" / "hooks.py"))
-    m.a = sys.modules[__name__]
+    m.bind(sys.modules[__name__])
     return m
 
 def fatal(message):

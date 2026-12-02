@@ -9,6 +9,12 @@ a = None
 BASH = "/bin/bash" if os.path.exists("/bin/bash") else None
 
 
+def bind(agent):
+    global a
+    a = agent
+    agent._log_anneal_event, agent._primary_dir = log_event, primary_dir  # tool copies installed before opt/hooks.py call these
+
+
 def is_subconscious():
     return pathlib.Path(a.AGENT_DIR).resolve().name == "subconscious"
 
