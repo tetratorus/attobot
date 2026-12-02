@@ -192,11 +192,9 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
         unwrapped = _unwrap(content).strip()
 
         if role == "user":
-            if unwrapped.startswith("[bg "):
-                had_tool_since_user = True
-            else:
-                last_user_sys = bool(SYS_MSG_RE.fullmatch(content))
-                had_tool_since_user = False
+            last_user_sys = bool(SYS_MSG_RE.fullmatch(content))
+            had_tool_since_user = False
+            if not unwrapped.startswith("[bg "):
                 consecutive_call = None
                 consecutive_run = 0
                 if unwrapped.startswith("[mail from "):
