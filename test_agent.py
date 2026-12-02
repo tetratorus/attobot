@@ -384,7 +384,8 @@ time.sleep(60)
         propose = self._load_mod("opt/tools/propose.py", "tool_propose")
 
         with mock.patch.object(agent, "AGENT_DIR", str(sub)), \
-             mock.patch.dict(agent.CFG, {"primary_dir": str(primary), "escalate_cooldown_s": 1800}):
+             mock.patch.dict(agent.CFG, {"primary_dir": str(primary)}), \
+             mock.patch("random.betavariate", MEAN_DRAW.betavariate):
             # PRUNE requires reason
             self.assertTrue(prune.run({"start": 1, "end": 3, "reason": ""}).startswith("error:"))
             res = prune.run({"start": 1, "end": 3, "reason": "polling loop"})
@@ -399,11 +400,11 @@ time.sleep(60)
             self.assertIn("subconscious-loop.json", res)
             self.assertIn("[loop_break]", json.loads((primary / "triggers/subconscious-loop.json").read_text())["message"])
 
-            # ESCALATE writes escalate-* and rate-limits subsequent call
+            # ESCALATE writes escalate-* as an escalate:<kind> element: no cooldown, the owner's answers pace it
             res1 = escalate.run({"name": "runway", "message": "balance low", "evidence": "LIFE.md:402"})
             self.assertIn("escalate-runway.json", res1)
             res2 = escalate.run({"name": "runway2", "message": "again", "evidence": "LIFE.md:402"})
-            self.assertTrue(res2.startswith("error: escalation rate-limited"))
+            self.assertIn("escalate-runway2.json", res2)
 
             # PROPOSE validates locus/op/regime and drops into anneal/proposals/
             self.assertTrue(propose.run({
