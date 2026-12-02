@@ -862,6 +862,29 @@ time.sleep(60)
         out_fact = sd.compute_digest(primary_dir=str(primary_fact), state_path=str(self.root / "sub_fact/.surprisal_state.json"), now=3100.0)
         self.assertIn("outward_reply", out_fact)
 
+        # 7. loop_break nudge flushes immediately after a tool result during an active tool loop,
+        #    while non-loop-break triggers still wait for idle
+        primary_flush = self.root / "agent_loop_flush"
+        primary_flush.mkdir()
+        (primary_flush / "trigger-queue").mkdir()
+        (primary_flush / "messages.jsonl").write_text(
+            json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"cat x\"}"}}]}) + "\n"
+            + json.dumps({"role": "tool", "tool_call_id": "c1", "content": "x"}) + "\n"
+        )
+        (primary_flush / "trigger-queue/001.json").write_text(
+            json.dumps({"role": "user", "content": "<system-message>[trigger heartbeat] ping</system-message>"})
+        )
+        (primary_flush / "trigger-queue/002.json").write_text(
+            json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-break] [loop_break] stop repeating cat x</system-message>"})
+        )
+        with mock.patch.object(agent, "AGENT_DIR", str(primary_flush)):
+            agent._flush_trigger_over_idle()
+        flushed = [json.loads(l) for l in (primary_flush / "messages.jsonl").read_text().splitlines()]
+        self.assertEqual(len(flushed), 3)
+        self.assertIn("[loop_break]", flushed[-1]["content"])
+        self.assertTrue((primary_flush / "trigger-queue/001.json").exists())
+        self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

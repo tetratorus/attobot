@@ -620,14 +620,28 @@ def _flush_trigger_over_idle():
         with _message_file(path) as f:
             lines = f.read().splitlines()
             last = _msg(lines[-1]) if lines else {}
-            if lines and (last.get("role") != "assistant" or last.get("tool_calls")):
+            is_idle = (not lines) or (last.get("role") == "assistant" and not last.get("tool_calls"))
+            is_after_tool = bool(lines) and last.get("role") == "tool"
+            if not is_idle and not is_after_tool:
                 return
             with _trigger_queue_lock:
-                pending = next(iter(sorted((pathlib.Path(AGENT_DIR) / "trigger-queue").glob("*.json"))), None)
+                queued = sorted((pathlib.Path(AGENT_DIR) / "trigger-queue").glob("*.json"))
+                pending, m = None, None
+                for cand in queued:
+                    try:
+                        cm = json.loads(cand.read_text())
+                    except Exception:
+                        continue
+                    if is_idle:
+                        pending, m = cand, cm
+                        break
+                    body = _unwrap_sys_msg(cm.get("content") or "")
+                    if body.startswith("[trigger subconscious-") and "[loop_break]" in body:
+                        pending, m = cand, cm
+                        break
                 if pending is None:
                     return
-                m = json.loads(pending.read_text())
-                if len(lines) >= 2 and _unwrap_sys_msg(_msg(lines[-2]).get("content") or "").startswith("[trigger "):
+                if is_idle and len(lines) >= 2 and _unwrap_sys_msg(_msg(lines[-2]).get("content") or "").startswith("[trigger "):
                     lines = lines[:-2]
                 lines.append(json.dumps(m))
                 _rewrite_messages(f, "\n".join(lines) + "\n")
