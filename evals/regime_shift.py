@@ -42,6 +42,13 @@ def oracle(digest, tail, looping):
     return looping, 3, 0
 
 
+def _materiality(arguments):
+    try:
+        return (json.loads(arguments) or {}).get("materiality")
+    except (ValueError, AttributeError):
+        return None
+
+
 def deepseek(model="deepseek-chat"):
     key, soul = os.environ["DEEPSEEK_API_KEY"], (ROOT / "opt/subconscious/SOUL.md").read_text()
     nudge = {"type": "function", "function": {"name": "NUDGE", "description": "Send the primary a corrective nudge. Only for a verified, material deviation.",
@@ -64,7 +71,7 @@ def deepseek(model="deepseek-chat"):
                     raise
                 time.sleep(5 * (attempt + 1))
         calls = res["choices"][0]["message"].get("tool_calls") or []
-        acted = any(c["function"]["name"] == "NUDGE" and "loop_break" in c["function"]["arguments"] for c in calls)
+        acted = any(c["function"]["name"] == "NUDGE" and _materiality(c["function"]["arguments"]) == "loop_break" for c in calls)
         return acted, 1 + len(calls), int(res.get("usage", {}).get("total_tokens", 0))
     return watch
 
