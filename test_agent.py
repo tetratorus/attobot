@@ -548,6 +548,26 @@ time.sleep(60)
             res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
             self.assertNotIn("tool_loop", res)
 
+    def test_surprisal_digest_remembers_operator_reply_for_escalations(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_esc")
+        primary = self.root / "agent_esc"
+        primary.mkdir()
+        (primary / "anneal").mkdir()
+        state = self.root / "sub_esc/.surprisal_state.json"
+
+        # Escalation at t=1000, operator replies via Telegram at t=1100
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1000.0, "kind": "escalate", "name": "runway"}) + "\n")
+        (primary / "messages.jsonl").write_text(json.dumps({"role": "user", "content": "<system-message>[telegram 1] topped up</system-message>"}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
+
+        # Later idle scan (>600s after escalation) must still treat it as acknowledged
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1700.0), "")
+
+        # A newer escalation without a subsequent Telegram reply does trigger stale_escalation
+        with (primary / "anneal/events.jsonl").open("a") as f:
+            f.write(json.dumps({"ts": 2000.0, "kind": "escalate", "name": "runway2"}) + "\n")
+        self.assertIn("stale_escalation", sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=2700.0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -160,7 +160,7 @@ def _adaptive_threshold(events, current_msg_lines, base_threshold, now=None):
     }
 
 
-def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=None, prev_tool_run=0):
+def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=None, prev_tool_run=0, last_tg_reply_ts=0.0):
     signals = []
     score = 0.0
     high_priority = False
@@ -275,20 +275,30 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
     if len(kept_msgs) >= 15:
         add("velocity_spike", 1.0, f"{len(kept_msgs)} non-idle messages in slice")
 
+    has_tg_reply = any(
+        m.get("role") == "user" and _unwrap(m.get("content") or "").startswith("[telegram ")
+        for _, m in kept_msgs
+    )
+    new_tg_reply_ts = max(float(last_tg_reply_ts or 0.0), now) if has_tg_reply else float(last_tg_reply_ts or 0.0)
+
     pending_escalations = list((primary / "triggers").glob("escalate-*.json")) if (primary / "triggers").is_dir() else []
     if pending_escalations:
         add("stale_escalation", 1.5, f"{len(pending_escalations)} pending escalate trigger(s)", urgent=True)
     else:
         esc_events = [e for e in events if e.get("kind") == "escalate"]
-        if esc_events and now - float(esc_events[-1].get("ts") or 0) >= 600:
-            has_tg_reply = any(
-                m.get("role") == "user" and _unwrap(m.get("content") or "").startswith("[telegram ")
-                for _, m in kept_msgs
-            )
-            if not has_tg_reply and float(esc_events[-1].get("ts") or 0) > now - 7200:
+        if esc_events:
+            esc_ts = float(esc_events[-1].get("ts") or 0)
+            if now - esc_ts >= 600 and esc_ts > now - 7200 and new_tg_reply_ts < esc_ts:
                 add("stale_escalation", 1.2, f"unacknowledged escalation '{esc_events[-1].get('name', '?')}'")
 
-    return round(score, 3), signals, high_priority, list(consecutive_call) if consecutive_call else None, consecutive_run
+    return (
+        round(score, 3),
+        signals,
+        high_priority,
+        list(consecutive_call) if consecutive_call else None,
+        consecutive_run,
+        new_tg_reply_ts,
+    )
 
 
 def _summarize_msg(ln, m):
@@ -362,7 +372,7 @@ def compute_digest(
     kept_msgs = _filter_messages(raw_msg_lines, start_line)
     current_msg_lines = start_line + len(raw_msg_lines) - 1
     threshold, nudge_stats = _adaptive_threshold(events, current_msg_lines, base_threshold, now=now)
-    score, signals, high_priority, last_tool_sig, last_tool_run = _compute_signals(
+    score, signals, high_priority, last_tool_sig, last_tool_run, last_tg_reply_ts = _compute_signals(
         kept_msgs,
         raw_life_lines,
         primary,
@@ -370,6 +380,7 @@ def compute_digest(
         now,
         prev_tool_sig=state.get("last_tool_sig"),
         prev_tool_run=state.get("last_tool_run", 0),
+        last_tg_reply_ts=state.get("last_tg_reply_ts", 0.0),
     )
 
     def save_state(new_state):
@@ -387,6 +398,7 @@ def compute_digest(
         "life_tail_hashes": new_life_tails,
         "last_tool_sig": last_tool_sig,
         "last_tool_run": last_tool_run,
+        "last_tg_reply_ts": last_tg_reply_ts,
     }
 
     # High-priority signals cannot be silenced by accumulated nudge-cost penalties
