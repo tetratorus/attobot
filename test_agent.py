@@ -634,10 +634,13 @@ time.sleep(60)
         self.assertIn("[surprisal digest]", out_reply)
         self.assertIn("outward_reply", out_reply)
 
-        # 3. If subc does not act on that wake, grace period + no-op backoff suppress routine follow-up wakes
+        # 3. If subc does not act on that wake, grace period + no-op backoff suppress routine follow-up wakes,
+        #    even when a file write and confirmation reply land in the same scan
         with (primary / "messages.jsonl").open("a") as f:
-            f.write(json.dumps({"role": "user", "content": "[telegram 12] Sounds good"}) + "\n")
-            f.write(json.dumps({"role": "assistant", "content": "Happy to help, let me know if you need anything else."}) + "\n")
+            f.write(json.dumps({"role": "user", "content": "[telegram 12] Write a quick note"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "w_cd", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"note.md\",\"content\":\"hi\"}"}}]}) + "\n")
+            f.write(json.dumps({"role": "tool", "tool_call_id": "w_cd", "content": "wrote note.md"}) + "\n")
+            f.write(json.dumps({"role": "assistant", "content": "Wrote note.md for you, let me know if you need anything else."}) + "\n")
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1120.0), "")
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1250.0), "")
         self.assertEqual(json.loads(state.read_text())["noop_wakes"], 1)

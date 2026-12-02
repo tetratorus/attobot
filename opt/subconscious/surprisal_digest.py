@@ -333,9 +333,9 @@ def _compute_signals(
     if file_deliverables:
         add("file_deliverable", 1.0, ", ".join(file_deliverables[:3]))
     if substantive_replies:
-        add("outward_reply", 1.0, f"{substantive_replies} substantive outward reply(ies)")
+        add("outward_reply", 0.2 if file_deliverables else 1.0, f"{substantive_replies} substantive outward reply(ies)")
     elif short_replies:
-        add("outward_reply", 0.4, f"{short_replies} short outward reply(ies)")
+        add("outward_reply", 0.2 if file_deliverables else 0.4, f"{short_replies} short outward reply(ies)")
     if peer_mails:
         add("peer_mail", 0.8, f"{peer_mails} inbound peer mail(s)")
     if high_stakes:
