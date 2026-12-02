@@ -526,6 +526,7 @@ def compute_digest(
         msg_lines=current_msg_lines,
         msg_bytes=new_msg_off,
     )
+    grew = new_msg_off != state.get("msg_offset", 0)
     state.update({
         "msg_offset": new_msg_off,
         "msg_prefix_hash": new_msg_hash,
@@ -549,7 +550,7 @@ def compute_digest(
     errors_now = bool(present & set(ERROR_SIGNALS))
     settled = []
     for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), events, watcher_turns, primary_turns)
+        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows) or grew, events, watcher_turns, primary_turns)
         if res is not None:
             settled.append((key, res))
 
