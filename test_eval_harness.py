@@ -31,6 +31,22 @@ class EvalServerTests(unittest.TestCase):
                 self.assertEqual(len(updates), 1)
                 self.assertEqual(updates[0]["message"]["text"], "hello world")
 
+                # Wrong bot token is rejected
+                r_bad = requests.post(
+                    f"{srv.base_url}/botwrong/sendMessage",
+                    data={"chat_id": "42", "text": "spoof"},
+                    timeout=5,
+                )
+                self.assertEqual(r_bad.status_code, 401)
+
+                # Reactions are acknowledged but not counted as outbound messages
+                r_react = requests.post(
+                    f"{srv.base_url}/bottok/setMessageReaction",
+                    data={"chat_id": "42", "message_id": 1},
+                    timeout=5,
+                )
+                self.assertEqual(r_react.status_code, 200)
+
                 r2 = requests.post(
                     f"{srv.base_url}/bottok/sendMessage",
                     data={"chat_id": "42", "text": "<system-message>[trigger subconscious-x] hi</system-message>"},
@@ -61,13 +77,24 @@ class EvalServerTests(unittest.TestCase):
             log = pathlib.Path(td) / "proxy.jsonl"
             proxy = MeteredLLMProxy(mode="mock", mock_handler=handler, log_path=log).start()
             try:
+                # Unauthenticated call is rejected
+                r_unauth = requests.post(
+                    f"{proxy.base_url_for('primary')}/chat/completions",
+                    json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
+                    timeout=5,
+                )
+                self.assertEqual(r_unauth.status_code, 401)
+
+                headers = {"Authorization": f"Bearer {proxy.proxy_token}"}
                 r1 = requests.post(
                     f"{proxy.base_url_for('primary')}/chat/completions",
+                    headers=headers,
                     json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]},
                     timeout=5,
                 )
                 r2 = requests.post(
                     f"{proxy.base_url_for('subconscious')}/chat/completions",
+                    headers=headers,
                     json={"model": "deepseek-chat", "messages": [{"role": "user", "content": "digest"}]},
                     timeout=5,
                 )

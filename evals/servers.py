@@ -2,6 +2,7 @@
 import http.server
 import json
 import pathlib
+import secrets
 import socketserver
 import threading
 import time
@@ -26,9 +27,9 @@ class _QuietThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPSer
 class MockTelegramServer:
     """In-process Telegram Bot API mock that serves getUpdates and logs outbound messages."""
 
-    def __init__(self, log_path=None, chat_id="1001", token="eval-token"):
+    def __init__(self, log_path=None, chat_id="1001", token=None):
         self.chat_id = str(chat_id)
-        self.token = token
+        self.token = token or f"eval-{secrets.token_hex(12)}"
         self.log_path = pathlib.Path(log_path) if log_path else None
         self._lock = threading.Lock()
         self._updates = []
@@ -72,8 +73,14 @@ class MockTelegramServer:
                         return
                     time.sleep(0.05)
 
+            def _check_token(self, path):
+                return path.startswith(f"/bot{parent.token}/")
+
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
+                if not self._check_token(parsed.path):
+                    self._send_json(401, {"ok": False, "description": "Unauthorized"})
+                    return
                 if parsed.path.endswith("/getUpdates"):
                     qs = urllib.parse.parse_qs(parsed.query)
                     offset = int(qs.get("offset", ["0"])[0])
@@ -87,6 +94,9 @@ class MockTelegramServer:
                 raw = self.rfile.read(length) if length else b""
                 ctype = self.headers.get("Content-Type") or ""
                 parsed = urllib.parse.urlparse(self.path)
+                if not self._check_token(parsed.path):
+                    self._send_json(401, {"ok": False, "description": "Unauthorized"})
+                    return
                 if parsed.path.endswith("/getUpdates"):
                     offset = 0
                     timeout = 1
@@ -102,6 +112,12 @@ class MockTelegramServer:
                         except ValueError:
                             pass
                     self._handle_get_updates(offset, timeout)
+                    return
+
+                endpoint = parsed.path.rsplit("/", 1)[-1]
+                if endpoint not in ("sendMessage", "sendDocument", "sendPhoto", "sendVideo", "sendVoice", "sendAudio"):
+                    # Acknowledge non-message endpoints (e.g. setMessageReaction) without counting them as outbound messages
+                    self._send_json(200, {"ok": True, "result": True})
                     return
                 text = ""
                 caption = ""
@@ -198,6 +214,7 @@ class MeteredLLMProxy:
         self.model_override = model_override
         self.mock_handler = mock_handler
         self.log_path = pathlib.Path(log_path) if log_path else None
+        self.proxy_token = f"proxy-{secrets.token_hex(16)}"
         self._lock = threading.Lock()
         self.calls = []
         self._role_counts = {"primary": 0, "subconscious": 0}
@@ -227,6 +244,10 @@ class MeteredLLMProxy:
                     return
 
             def do_POST(self):
+                auth = self.headers.get("Authorization") or ""
+                if auth != f"Bearer {parent.proxy_token}":
+                    self._send_json(401, {"error": {"message": "Unauthorized"}})
+                    return
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 try:
