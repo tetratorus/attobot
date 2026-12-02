@@ -872,6 +872,23 @@ time.sleep(60)
         self.assertFalse((primary_flush / "trigger-queue/002.json").exists())
 
 
+class StashDirectiveTests(unittest.TestCase):
+    def test_directive_stays_in_the_transcript_until_its_stash_lands(self):
+        from unittest import mock
+        import agent
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "messages.jsonl"
+            rows = [{"role": "assistant", "content": f"step {i}"} for i in range(4)]
+            rows.append({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 2</system-message>"})
+            path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            seen = []
+            with mock.patch.object(agent, "AGENT_DIR", d), mock.patch.object(agent, "life"), \
+                    mock.patch.object(agent, "stash_messages", lambda a: seen.append((a, "STASH_MESSAGE" in path.read_text()))):
+                agent._exec_stash_directive("1 2")
+            self.assertEqual(seen, [({"start": 1, "end": 2}, True)])
+            self.assertNotIn("STASH_MESSAGE", path.read_text())
+
+
 class SingleWriterFenceTests(unittest.TestCase):
     def setUp(self):
         import agent

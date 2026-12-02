@@ -851,18 +851,21 @@ def _stash_directive_arg(content):
 
 def _exec_stash_directive(arg):
     path = f"{AGENT_DIR}/messages.jsonl"
+    directive = lambda m: m.get("role") == "user" and _stash_directive_arg(m.get("content") or "") is not None
     with _message_file(path) as f:
-        msgs = [json.loads(ln) for ln in f.read().splitlines()]
-        kept = [m for m in msgs if not (m.get("role") == "user" and _stash_directive_arg(m.get("content") or "") is not None)]
-        _rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in kept))
-        n = len(kept)
+        n = sum(not directive(json.loads(ln)) for ln in f.read().splitlines())
     p = arg.split() if arg else []
-    if arg == "all" and n > 1:
-        stash_messages({"start": 1, "end": n})
-    elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
-        stash_messages({"start": int(p[0]), "end": int(p[1])})
-    else:
-        stash_messages({})
+    try:  # the directive stays until its stash lands: until then the PRUNE is still in flight
+        if arg == "all" and n > 1:
+            stash_messages({"start": 1, "end": n})
+        elif len(p) == 2 and p[0].isdigit() and p[1].isdigit():
+            stash_messages({"start": int(p[0]), "end": int(p[1])})
+        else:
+            stash_messages({})
+    finally:
+        with _message_file(path) as f:
+            msgs = [json.loads(ln) for ln in f.read().splitlines()]
+            _rewrite_messages(f, "".join(json.dumps(m) + "\n" for m in msgs if not directive(m)))
     life(f"[stash directive] {arg or 'default'}")
 
 # ---------- main loop ----------

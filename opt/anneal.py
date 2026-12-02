@@ -43,7 +43,7 @@ def owner_verdict(messages):
 OWNER_PRAISED_FIX_RE = re.compile(r"\bfix(?:ed|ing)\s+(?:\w+\s+){0,2}?(?:mistake|typo|error)s?\b", re.IGNORECASE)  # praise for a repair, not a correction
 
 def in_flight(primary):
-    """Trigger names of acts still on their way to the primary (trigger file or queue): none has had a chance to work yet."""
+    """Trigger names of acts still on their way to the primary (trigger file, queue, or a stash directive not yet landed)."""
     primary, names = pathlib.Path(primary), []
     names += [t.stem for t in (primary / "triggers").glob("*.json")]
     for q in (primary / "trigger-queue").glob("*.json"):
@@ -51,6 +51,10 @@ def in_flight(primary):
             names += re.findall(r"\[trigger ([^\]\s]+)\]", json.loads(q.read_text()).get("content") or "")
         except (OSError, ValueError, AttributeError):
             continue
+    try:
+        names += re.findall(r"\[trigger ([^\]\s]+)\] STASH_MESSAGE:", (primary / "messages.jsonl").read_text(errors="replace"))
+    except OSError:
+        pass
     return {n for n in names if n.startswith(("subconscious-", "escalate-"))}
 
 def _read_json(path, default):

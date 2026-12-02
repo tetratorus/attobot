@@ -730,7 +730,7 @@ class OneElementEngineTests(unittest.TestCase):
         def land(n, h):  # the primary executes the directive: n lines become one stash marker
             for t in (self.primary / "triggers").glob("*.json"):
                 t.unlink()
-            rows = (self.primary / "messages.jsonl").read_text().splitlines()
+            rows = [r for r in (self.primary / "messages.jsonl").read_text().splitlines() if "STASH_MESSAGE" not in r]
             (self.primary / "blobs").mkdir(exist_ok=True)
             (self.primary / "blobs" / h).write_text("stashed lines")
             marker = json.dumps({"role": "user", "content": f"<system-message>\n{n} lines stashed to [stash {h}]. \nsummary: s</system-message>"})
@@ -743,14 +743,20 @@ class OneElementEngineTests(unittest.TestCase):
         queued = self.primary / "trigger-queue" / "001.json"  # the primary is busy: the directive waits in its queue
         queued.parent.mkdir()
         (self.primary / "triggers" / "subconscious-stash.json").unlink()
-        queued.write_text(json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 30</system-message>"}))
+        directive = json.dumps({"role": "user", "content": "<system-message>[trigger subconscious-stash] STASH_MESSAGE: 1 30</system-message>"})
+        queued.write_text(directive)
         self.assertEqual(self.law.in_flight(self.primary), {"subconscious-stash"})
         self.assertIn("error:", run_prune(1, 30))  # its line numbers are stale once the pending stash lands
         self._say(("assistant", "still busy"))
         self.assertEqual(self._digest(1060.0), "")  # an act still on its way is no evidence: no loss, no re-wake
         self.assertEqual(self._ledger()["wake:context_rot"]["x"], 0.0)
 
-        queued.unlink()
+        queued.unlink()  # delivered: the directive stays in the transcript while its stash runs
+        with open(self.primary / "messages.jsonl", "a") as f:
+            f.write(directive + "\n")
+        self.assertEqual(self.law.in_flight(self.primary), {"subconscious-stash"})
+        self.assertEqual(self._digest(1090.0), "")
+        self.assertEqual(self._ledger()["wake:context_rot"]["x"], 0.0)
         land(30, "aaaaaaaaaaaa")
         self._digest(1120.0)
         self.assertTrue(self._ledger()["wake:context_rot"]["open"]["relieved"])  # removing its own signature proves nothing yet
