@@ -194,18 +194,18 @@ class BehaviouralAnnealingPhase1Tests(unittest.TestCase):
 
     def test_tool_resolution_case_insensitive_and_bash_command_alias(self):
         import agent
-        name, fn, args = agent._resolve_tool("Bash", {"command": "echo hi"})
+        name, fn, args = agent._x().resolve_tool("Bash", {"command": "echo hi"})
         self.assertEqual(name, "BASH")
         self.assertIs(fn, agent.TOOL_FNS["BASH"])
         self.assertEqual(args["cmd"], "echo hi")
 
-        name2, fn2, args2 = agent._resolve_tool("read_file", {"path": "x"})
+        name2, fn2, args2 = agent._x().resolve_tool("read_file", {"path": "x"})
         self.assertEqual(name2, "READ_FILE")
         self.assertIs(fn2, agent.TOOL_FNS["READ_FILE"])
         self.assertEqual(args2, {"path": "x"})
 
         with self.assertRaises(KeyError):
-            agent._resolve_tool("nonexistent_tool", {})
+            agent._x().resolve_tool("nonexistent_tool", {})
 
     def test_bash_uses_bin_bash(self):
         import agent
@@ -314,20 +314,20 @@ time.sleep(60)
             {"role": "assistant", "content": "ready"},
             {"role": "user", "content": "<system-message>[start] solo</system-message>"},
         ]
-        collapsed = agent._collapse_bursts(msgs)
+        collapsed = agent._x().collapse_bursts(msgs)
         self.assertEqual(len(collapsed), 3)
         self.assertIn("provider=anthropic (2 earlier collapsed)", collapsed[0]["content"])
         self.assertEqual(collapsed[1], {"role": "assistant", "content": "ready"})
         self.assertEqual(collapsed[2]["content"], "<system-message>[start] solo</system-message>")
-        self.assertEqual(agent._collapse_bursts(collapsed), collapsed)
+        self.assertEqual(agent._x().collapse_bursts(collapsed), collapsed)
 
         with mock.patch.object(agent, "life"):
             dirty = "Summary text.<tool_call>{\"name\":\"BASH\",\"arguments\":{\"cmd\":\"ls\"}}</tool_call>\n<｜DSML｜function_calls><invoke name=\"BASH\"/></｜DSML｜function_calls>"
-            self.assertEqual(agent._sanitize_summary(dirty), "Summary text.")
+            self.assertEqual(agent._x().sanitize_summary(dirty), "Summary text.")
             only_markup = "<function_calls><invoke name=\"BASH\"></invoke></function_calls>"
-            self.assertEqual(agent._sanitize_summary(only_markup), "(summary unavailable)")
+            self.assertEqual(agent._x().sanitize_summary(only_markup), "(summary unavailable)")
             json_dump = json.dumps({"tool_calls": [{"id": "1", "function": {"name": "BASH"}}]})
-            self.assertEqual(agent._sanitize_summary(json_dump), "(summary unavailable)")
+            self.assertEqual(agent._x().sanitize_summary(json_dump), "(summary unavailable)")
 
     def test_silent_idle_compaction_replaces_selfwipe(self):
         import agent
@@ -346,7 +346,7 @@ time.sleep(60)
              mock.patch.object(agent, "BLOB_DIR", str(sub_dir / "blobs")), \
              mock.patch.dict(agent.CFG, {"subconscious_compact_lines": 5, "subconscious_compact_chars": 40000}), \
              mock.patch.object(agent, "llm", return_value={"role": "assistant", "content": "compact summary"}):
-            self.assertTrue(agent._maybe_compact_subconscious())
+            self.assertTrue(agent._x().compact_subconscious())
             compacted = [json.loads(l) for l in stream.read_text().splitlines()]
             # Preserves trailing plain assistant reply so _flush_trigger_over_idle stays unblocked
             self.assertEqual(len(compacted), 2)
@@ -358,7 +358,7 @@ time.sleep(60)
             after_flush = [json.loads(l) for l in stream.read_text().splitlines()]
             self.assertIn("[trigger primary] next", after_flush[-1]["content"])
             # Under budget -> no-op
-            self.assertFalse(agent._maybe_compact_subconscious())
+            self.assertFalse(agent._x().compact_subconscious())
 
     def test_bounded_subc_tools_prune_nudge_escalate_propose(self):
         import agent
@@ -684,25 +684,32 @@ time.sleep(60)
         (sub / "messages.jsonl").write_text("")
 
         # Primary boot appends [start] and forces an initial turn (last_hash == "")
+        start = {"role": "user", "content": "<system-message>[start] multimodal_support=False provider=openai_compat</system-message>"}
         with mock.patch.object(agent, "AGENT_DIR", str(primary)):
-            self.assertEqual(agent._init_startup_state(), "")
+            agent.append_msg(start, agent_dir=str(primary))
+            self.assertEqual(agent._x().startup_state(), "")
             self.assertIn("[start]", (primary / "messages.jsonl").read_text())
 
-        # Subconscious boot with empty or idle transcript does NOT append [start] and matches file_hash()
+        # Subconscious boot with empty or idle transcript drops its [start] and matches file_hash()
         with mock.patch.object(agent, "AGENT_DIR", str(sub)):
-            h = agent._init_startup_state()
+            agent.append_msg(start, agent_dir=str(sub))
+            h = agent._x().startup_state()
             self.assertEqual(h, hashlib.sha256((sub / "messages.jsonl").read_bytes()).hexdigest())
             self.assertEqual((sub / "messages.jsonl").read_text(), "")
 
             # Idle trailing assistant reply also stays silent at boot
             (sub / "messages.jsonl").write_text(json.dumps({"role": "assistant", "content": "done"}) + "\n")
-            h_idle = agent._init_startup_state()
+            agent.append_msg(start, agent_dir=str(sub))
+            h_idle = agent._x().startup_state()
             self.assertEqual(h_idle, hashlib.sha256((sub / "messages.jsonl").read_bytes()).hexdigest())
+            self.assertNotIn("[start]", (sub / "messages.jsonl").read_text())
 
             # Unanswered trigger still wakes on restart
             with (sub / "messages.jsonl").open("a") as f:
                 f.write(json.dumps({"role": "user", "content": "<system-message>[surprisal digest]</system-message>"}) + "\n")
-            self.assertEqual(agent._init_startup_state(), "")
+            agent.append_msg(start, agent_dir=str(sub))
+            self.assertEqual(agent._x().startup_state(), "")
+            self.assertTrue((sub / "messages.jsonl").read_text().rstrip().endswith("[surprisal digest]</system-message>\"}"))
 
     def test_high_stakes_ignores_readonly_and_catches_mutations_plus_context_rot(self):
         sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_hs_rot")
@@ -781,28 +788,28 @@ time.sleep(60)
             return [{"role": "user", "content": f"<system-message>[surprisal digest] budget={n} signals=x</system-message>"}] + msgs[1:]
 
         msgs_4 = make_wake(4)
-        self.assertEqual(agent._wake_tool_rounds(msgs_4), 4)
+        self.assertEqual(agent._x().wake_tool_rounds(msgs_4), 4)
         msgs_with_bg = msgs_4 + [{"role": "user", "content": "<system-message>[bg t3] finished</system-message>"}]
-        self.assertEqual(agent._wake_tool_rounds(msgs_with_bg), 4)
+        self.assertEqual(agent._x().wake_tool_rounds(msgs_with_bg), 4)
 
         with mock.patch.object(agent, "AGENT_DIR", str(primary)):
-            self.assertFalse(agent._subconscious_round_cap_reached(with_budget(msgs_4, 1), extra_rounds=1))
+            self.assertFalse(agent._x().round_cap_reached(with_budget(msgs_4, 1), extra_rounds=1))
 
         with mock.patch.object(agent, "AGENT_DIR", str(sub)):
             # The digest's budget (primary turns governed) is the cap; no budget means one round
-            self.assertEqual(agent._wake_budget(with_budget(msgs_4, 5)), 5)
-            self.assertFalse(agent._subconscious_round_cap_reached(with_budget(msgs_4, 5)))
-            self.assertTrue(agent._subconscious_round_cap_reached(with_budget(msgs_4, 5), extra_rounds=1))
-            self.assertTrue(agent._subconscious_round_cap_reached(with_budget(make_wake(2), 2)))
-            self.assertEqual(agent._wake_budget(make_wake(0)), 1)
-            self.assertTrue(agent._subconscious_round_cap_reached(make_wake(0), extra_rounds=1))
+            self.assertEqual(agent._x().wake_budget(with_budget(msgs_4, 5)), 5)
+            self.assertFalse(agent._x().round_cap_reached(with_budget(msgs_4, 5)))
+            self.assertTrue(agent._x().round_cap_reached(with_budget(msgs_4, 5), extra_rounds=1))
+            self.assertTrue(agent._x().round_cap_reached(with_budget(make_wake(2), 2)))
+            self.assertEqual(agent._x().wake_budget(make_wake(0)), 1)
+            self.assertTrue(agent._x().round_cap_reached(make_wake(0), extra_rounds=1))
             # A new digest starts a new wake
             msgs_next = with_budget(msgs_4, 4) + [
                 {"role": "assistant", "content": "[wake budget (4 rounds) spent; waiting for next digest]"},
                 {"role": "user", "content": "<system-message>[surprisal digest] budget=3 signals=y</system-message>"},
             ]
-            self.assertEqual(agent._wake_tool_rounds(msgs_next), 0)
-            self.assertFalse(agent._subconscious_round_cap_reached(msgs_next))
+            self.assertEqual(agent._x().wake_tool_rounds(msgs_next), 0)
+            self.assertFalse(agent._x().round_cap_reached(msgs_next))
 
     def test_prune_antithrash_and_tool_loop_suppresses_context_rot(self):
         from unittest import mock

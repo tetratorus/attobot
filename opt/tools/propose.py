@@ -54,7 +54,7 @@ def run(args):
     now = time.time()
     digest = hashlib.sha256(f"{now}:{locus}:{op}:{target}:{diff}:{os.urandom(4).hex()}".encode()).hexdigest()[:8]
     prop_id = f"{int(now)}-{digest}"
-    primary = agent._primary_dir()
+    primary = agent._x().primary_dir()
     pdir = primary / "anneal" / "proposals"
     pdir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -72,7 +72,7 @@ def run(args):
     tmp = dest.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n")
     tmp.replace(dest)
-    agent._log_anneal_event(
+    agent._x().log_event(
         "proposal",
         {"id": prop_id, "locus": locus, "op": op, "target": target, "regime": regime},
         agent_dir=primary,

@@ -51,7 +51,7 @@ def run(args):
         primary_lines = len((primary / "messages.jsonl").read_text().splitlines())
     except OSError:
         primary_lines = 0
-    agent._log_anneal_event(
+    agent._x().log_event(
         "nudge",
         {"name": name, "materiality": materiality, "evidence": evidence[:500], "primary_lines": primary_lines},
         agent_dir=primary,

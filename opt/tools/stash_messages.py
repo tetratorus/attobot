@@ -45,5 +45,5 @@ def run(args):
     spec = {"message": f"STASH_MESSAGE: {start} {end}", "next": 0}
     tdir.mkdir(parents=True, exist_ok=True)
     trigger_path.write_text(json.dumps(spec))
-    agent._log_anneal_event("prune", {"start": start, "end": end, "reason": reason[:500]}, agent_dir=primary)
+    agent._x().log_event("prune", {"start": start, "end": end, "reason": reason[:500]}, agent_dir=primary)
     return f"created {trigger_path} — will stash lines {start}-{end} on next tick ({reason})"

@@ -58,11 +58,11 @@ def run(args):
                 ledger[key].pop("open")  # nobody was asked to answer a held alert: only a correction is evidence
         arm = law.choose(ledger, key, ctx={"ts": time.time(), "lines": len(rows)}, censored=True)
     if arm == "rest":
-        agent._log_anneal_event("escalate_held", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
+        agent._x().log_event("escalate_held", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
         return f"held: the owner has not been answering '{key[9:]}' escalations; NUDGE the primary or wait for the owner to speak"
     tdir = primary / "triggers"
     tdir.mkdir(parents=True, exist_ok=True)
     spec = {"message": f"{message}\nEvidence: {evidence}", "next": 0}
     (tdir / f"{name}.json").write_text(json.dumps(spec))
-    agent._log_anneal_event("escalate", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
+    agent._x().log_event("escalate", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
     return f"created {tdir / f'{name}.json'}"
