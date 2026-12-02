@@ -561,12 +561,17 @@ class OneElementEngineTests(unittest.TestCase):
     def test_older_units_and_edits_files_are_adopted_into_the_ledger(self):
         adir = self.primary / "anneal"
         adir.mkdir(parents=True, exist_ok=True)
-        (adir / "units.json").write_text(json.dumps({"u1": {"text": "Cite sources.", "inertia": 3.0, "granularity": "fine"}}))
+        blob = anneal._archive_blob(self.primary, "Drain blue, then green, then reset staging.")
+        (adir / "units.json").write_text(json.dumps({"u1": {"text": "Cite sources.", "inertia": 3.0, "granularity": "fine"},
+                                                     "u2": {"text": "Drain, reset.", "inertia": 1.0, "granularity": "coarse", "archive_ref": blob, "lookups": 1}}))
+        (adir / "events.jsonl").write_text(json.dumps({"kind": "blob_lookup", "hash": blob, "ts": 5.0}) + "\n")
         (adir / "edits.json").write_text(json.dumps({"edits": [{"id": "e9", "target": "u1", "status": "accepted"}]}))
         anneal.run_pass(self.primary)
         ledger = self._ledger()
         self.assertEqual(anneal.inertia(ledger["unit:u1"]), 3.0)
         self.assertEqual(ledger["edit:e9"]["status"], "accepted")
+        self.assertEqual((ledger["unit:u2"]["granularity"], ledger["unit:u2"]["text"]), ("fine", "Drain blue, then green, then reset staging."))
+        self.assertGreater(anneal.inertia(ledger["unit:u2"]), 1.0)  # the counted lookup and the new one both re-expand it
         self.assertIn("- Cite sources.", (self.primary / "MEMORY.md").read_text())
 
     def test_switching_cost_is_hysteresis_and_free_elements_draw(self):

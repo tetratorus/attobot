@@ -422,15 +422,18 @@ def render_memory(agent_dir, L, memory_limit=10000, stats=None):
         tmp.replace(mem_path)
     return rendered, hashlib.sha256(rendered.encode("utf-8")).hexdigest()[:16]
 
-def _adopt_legacy(anneal_dir, L):
-    """Older agents kept guidance in units.json and edits.json: adopt them once into the ledger."""
+def _adopt_legacy(adir, L, stats):
+    """Older agents kept guidance in units.json and edits.json: adopt them once, replaying counted lookups as occasions."""
+    anneal_dir = adir / "anneal"
     if any(k.startswith(("unit:", "edit:")) for k in L):
         return
     for uid, u in (_read_json(anneal_dir / "units.json", {}) or {}).items():
         if isinstance(u, dict) and u.get("text"):
             _make_unit(L, uid, u["text"], u.get("scope"), u.get("inertia", 0.0), u.get("granularity", "fine"), u.get("archive_ref"),
                        u.get("owner_order"), u.get("deviation_key"), u.get("created_at")).update(
-                {k: u[k] for k in ("lookups", "mnemonic_failures", "reexpandable", "updated_at") if k in u})
+                {k: u[k] for k in ("mnemonic_failures", "reexpandable", "updated_at") if k in u})
+            for _ in range(int(u.get("lookups") or 0) if u.get("archive_ref") else 0):
+                _handle_blob_lookup(adir, L, {"hash": u["archive_ref"], "ts": u.get("updated_at")}, stats)
     for e in (_read_json(anneal_dir / "edits.json", {}) or {}).get("edits") or []:
         if isinstance(e, dict) and e.get("id"):
             element(L, f"edit:{e['id']}", prior=(0.0, 0.0), **{k: v for k, v in e.items() if k not in ("act", "rest")})
@@ -448,7 +451,7 @@ def run_pass(agent_dir, memory_limit=10000):
                             "promotions", "pushbacks", "reexpanded", "coarsened", "memory_chars")}
     stats["render_hash"] = ""
     with ledger(adir) as L:
-        _adopt_legacy(anneal_dir, L)
+        _adopt_legacy(adir, L, stats)
         events_path, managed, emitted = anneal_dir / "events.jsonl", any(k.startswith("unit:") for k in L), []
         consumed = _ingest_proposals(anneal_dir, L, adir, stats)
         if events_path.exists():
@@ -490,6 +493,7 @@ def run_pass(agent_dir, memory_limit=10000):
                         _make_unit(L, f"legacy-{idx}-{hashlib.sha256(txt.encode()).hexdigest()[:6]}", txt, now=0.0)
             rendered, rhash = render_memory(adir, L, memory_limit=memory_limit, stats=stats)
             stats["memory_chars"], stats["render_hash"] = len(rendered), rhash
+        if any(k.startswith(("unit:", "edit:")) for k in L):
             _write_views(anneal_dir, L)
         for pfile in consumed:
             pfile.unlink(missing_ok=True)
