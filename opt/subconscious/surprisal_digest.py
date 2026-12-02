@@ -526,7 +526,7 @@ def compute_digest(
         msg_lines=current_msg_lines,
         msg_bytes=new_msg_off,
     )
-    grew = new_msg_off != state.get("msg_offset", 0)
+    grew = (new_msg_off, new_msg_hash) != (state.get("msg_offset", 0), state.get("msg_prefix_hash"))
     state.update({
         "msg_offset": new_msg_off,
         "msg_prefix_hash": new_msg_hash,
