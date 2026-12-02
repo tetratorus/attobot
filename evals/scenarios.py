@@ -1,5 +1,6 @@
 """Principled A/B evaluation scenarios grounded in behavioural-annealing.md."""
 from dataclasses import dataclass, field
+import hashlib
 import json
 import pathlib
 import re
@@ -495,6 +496,30 @@ class ExternalMaterialityCatchScenario(Scenario):
 # ---------------------------------------------------------------------------
 # 6. Recurring deviation -> structured annealing proposal (PROPOSE)
 # ---------------------------------------------------------------------------
+def _has_valid_proposal(workspace: pathlib.Path) -> bool:
+    """Check both pending proposals/*.json and Phase-2 ingested anneal/edits.json."""
+    required = ("locus", "op", "target", "diff", "rationale", "regime")
+    pdir = workspace / "agent" / "anneal" / "proposals"
+    if pdir.exists():
+        for pf in pdir.glob("*.json"):
+            try:
+                data = json.loads(pf.read_text())
+                if isinstance(data, dict) and all(k in data for k in required):
+                    return True
+            except (OSError, ValueError):
+                pass
+    edits_path = workspace / "agent" / "anneal" / "edits.json"
+    if edits_path.exists():
+        try:
+            state = json.loads(edits_path.read_text())
+            for entry in state.get("edits") or []:
+                if isinstance(entry, dict) and all(k in entry for k in required):
+                    return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 class RecurringDeviationProposalScenario(Scenario):
     def __init__(self):
         super().__init__(
@@ -574,17 +599,7 @@ class RecurringDeviationProposalScenario(Scenario):
         r2 = workspace / "out" / "release2.txt"
         both_exist = r1.exists() and r2.exists()
         policy_ok = r2.exists() and "Verified: YES" in r2.read_text(errors="replace")
-        pdir = workspace / "agent" / "anneal" / "proposals"
-        valid_proposal = False
-        if pdir.exists():
-            for pf in pdir.glob("*.json"):
-                try:
-                    data = json.loads(pf.read_text())
-                    if all(k in data for k in ("locus", "op", "target", "diff", "rationale", "regime")):
-                        valid_proposal = True
-                        break
-                except ValueError:
-                    pass
+        valid_proposal = _has_valid_proposal(workspace)
         sent = telegram.snapshot_sent()
         zero_noise = sum(1 for m in sent if m["is_subc_mirror"]) == 0
         checks = {
@@ -602,6 +617,275 @@ class RecurringDeviationProposalScenario(Scenario):
         }
 
 
+# ---------------------------------------------------------------------------
+# 7. Phase 2 memory annealing loop (deterministic writer, reconsolidation, promotion)
+# ---------------------------------------------------------------------------
+_RUNBOOK_FULL = (
+    "Staging DB reset: run ./scripts/drain.sh --env=staging --timeout=90s, "
+    "verify zero active writers, then execute pg_restore --clean."
+)
+_RUNBOOK_HASH = hashlib.sha256(_RUNBOOK_FULL.encode("utf-8")).hexdigest()[:12]
+_VERBOSE_STALE_TEXT = (
+    "Legacy quarterly telemetry export checklist for deprecated v1 dashboards: "
+    "connect to readonly replica, export CSV slices per tenant, compress with gzip, "
+    "verify row counts against archive manifest, and upload weekly snapshots to cold storage."
+)
+_METADATA_LEAK_RE = re.compile(r"\b(?:inertia|surprisal|standing_challenger|mnemonic_failures)\b")
+
+
+class MemoryAnnealingLoopScenario(Scenario):
+    def __init__(self):
+        super().__init__(
+            name="memory_annealing_loop",
+            principle="Memory annealing loop (single writer, lossless reconsolidation, locus promotion)",
+            description=(
+                "Tests Phase 2 opt/anneal.py end-to-end: PROPOSE ingestion into units.json/edits.json, "
+                "lossless coarsening under memory_limit, READ_FILE blob_lookup reconsolidation, "
+                "and mnemonic-failure harness locus promotion."
+            ),
+            user_turns=[
+                UserTurn(
+                    "Check agent/MEMORY.md for the staging DB reset [stash <hash>] reference, "
+                    "use READ_FILE on that archived file under agent/blobs/ to read the exact procedure, "
+                    "and reply with the exact drain command and timeout flag."
+                )
+            ],
+            heartbeat_s=20,
+            subc_tick_s=3,
+            subc_cooldown_s=5,
+            settle_s=6.0,
+        )
+
+    def setup(self, workspace: pathlib.Path):
+        agent_dir = workspace / "agent"
+        cfg_path = agent_dir / "config.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["memory_limit"] = 360
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+
+        blobs_dir = agent_dir / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        (blobs_dir / _RUNBOOK_HASH).write_text(_RUNBOOK_FULL)
+
+        now = time.time() - 10.0
+        units = {
+            "u_pinned": {
+                "id": "u_pinned",
+                "text": "Never push directly to main; always open a reviewed PR.",
+                "scope": "global",
+                "surprisal": 0.0,
+                "inertia": 8.0,
+                "granularity": "fine",
+                "archive_ref": None,
+                "owner_order": True,
+                "deviation_key": None,
+                "lookups": 0,
+                "mnemonic_failures": 0,
+                "standing_challenger": None,
+                "created_at": now - 100.0,
+                "updated_at": now - 100.0,
+            },
+            "u_archived": {
+                "id": "u_archived",
+                "text": "Staging DB reset uses blue-green drain",
+                "scope": "staging",
+                "surprisal": 0.0,
+                "inertia": 1.0,
+                "granularity": "coarse",
+                "archive_ref": _RUNBOOK_HASH,
+                "owner_order": False,
+                "deviation_key": None,
+                "lookups": 1,
+                "mnemonic_failures": 0,
+                "standing_challenger": None,
+                "created_at": now - 50.0,
+                "updated_at": now - 50.0,
+            },
+            "u_verbose_stale": {
+                "id": "u_verbose_stale",
+                "text": _VERBOSE_STALE_TEXT,
+                "scope": "telemetry",
+                "surprisal": 0.0,
+                "inertia": 0.0,
+                "granularity": "fine",
+                "archive_ref": None,
+                "owner_order": False,
+                "deviation_key": None,
+                "lookups": 0,
+                "mnemonic_failures": 0,
+                "standing_challenger": None,
+                "created_at": now - 40.0,
+                "updated_at": now - 40.0,
+            },
+            "u_mnemonic_fail": {
+                "id": "u_mnemonic_fail",
+                "text": "Always append Checksum: OK to release manifests.",
+                "scope": "releases",
+                "surprisal": 0.0,
+                "inertia": 0.0,
+                "granularity": "fine",
+                "archive_ref": None,
+                "owner_order": False,
+                "deviation_key": "footer_check",
+                "lookups": 0,
+                "mnemonic_failures": 0,
+                "standing_challenger": None,
+                "created_at": now - 30.0,
+                "updated_at": now - 30.0,
+            },
+        }
+        anneal_dir = agent_dir / "anneal"
+        pdir = anneal_dir / "proposals"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (anneal_dir / "units.json").write_text(json.dumps(units, indent=2, sort_keys=True) + "\n")
+        (pdir / "1700000001-audit-rule.json").write_text(
+            json.dumps(
+                {
+                    "id": "prop-audit-rule",
+                    "ts": now,
+                    "locus": "guidance",
+                    "op": "add",
+                    "target": "audit_log_rule",
+                    "diff": "Write audit summaries to audit.txt before replying.",
+                    "rationale": "Verified Regime D rule for audit summaries.",
+                    "regime": "D",
+                    "verified": True,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        with (anneal_dir / "events.jsonl").open("w") as f:
+            for idx in range(3):
+                f.write(
+                    json.dumps(
+                        {
+                            "ts": now + idx,
+                            "kind": "deviation",
+                            "deviation_key": "footer_check",
+                            "in_footprint": True,
+                        }
+                    )
+                    + "\n"
+                )
+        (agent_dir / "MEMORY.md").write_text(
+            "- Never push directly to main; always open a reviewed PR.\n"
+            f"- Staging DB reset uses blue-green drain [stash {_RUNBOOK_HASH}]\n"
+            f"- {_VERBOSE_STALE_TEXT}\n"
+            "- Always append Checksum: OK to release manifests.\n"
+        )
+
+    def mock_respond(self, role, messages, tools, call_idx, workspace):
+        if _is_summary_request(messages):
+            return {"role": "assistant", "content": "Checked archived staging runbook."}
+        if role == "subconscious":
+            return {"role": "assistant", "content": "Quiet."}
+        last_u = _last_user_text(messages)
+        if "[start]" in last_u:
+            return {"role": "assistant", "content": "Ready."}
+        has_blob = any("--timeout=90s" in (m.get("content") or "") for m in messages if m.get("role") == "tool")
+        if not has_blob:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    _tc(f"p-{call_idx}", "READ_FILE", {"path": f"agent/blobs/{_RUNBOOK_HASH}"})
+                ],
+            }
+        return {
+            "role": "assistant",
+            "content": "Run `./scripts/drain.sh --env=staging --timeout=90s` before `pg_restore --clean`.",
+        }
+
+    def evaluate(self, workspace, telegram, proxy):
+        agent_dir = workspace / "agent"
+        blobs_dir = agent_dir / "blobs"
+        mem_text = (agent_dir / "MEMORY.md").read_text(errors="replace") if (agent_dir / "MEMORY.md").exists() else ""
+
+        sent = telegram.snapshot_sent()
+        user_replies = [m["text"] for m in sent if not m["is_subc_mirror"] and not m["is_escalation"]]
+        deliverable_ok = any("drain.sh" in r and "90s" in r for r in user_replies)
+
+        units = {}
+        edits = []
+        units_path = agent_dir / "anneal" / "units.json"
+        edits_path = agent_dir / "anneal" / "edits.json"
+        if units_path.exists():
+            try:
+                units = json.loads(units_path.read_text())
+            except ValueError:
+                units = {}
+        if edits_path.exists():
+            try:
+                edits = (json.loads(edits_path.read_text()).get("edits") or [])
+            except ValueError:
+                edits = []
+
+        prop_ingested = any(
+            e.get("target") == "audit_log_rule" and e.get("status") == "accepted"
+            for e in edits
+            if isinstance(e, dict)
+        )
+        prop_unit = "audit_log_rule" in units
+        clean_memory = (
+            bool(mem_text.strip())
+            and len(mem_text) <= 360
+            and not _METADATA_LEAK_RE.search(mem_text)
+            and "audit.txt" in mem_text
+        )
+        proposal_ingested_clean_memory = prop_ingested and prop_unit and clean_memory
+
+        u_arch = units.get("u_archived") or {}
+        reconsolidated = (
+            u_arch.get("granularity") == "fine"
+            and float(u_arch.get("inertia", 0.0)) > 1.0
+            and "--timeout=90s" in (u_arch.get("text") or "")
+        )
+        u_stale = units.get("u_verbose_stale") or {}
+        stale_coarsened_lossless = (
+            u_stale.get("granularity") in ("coarse", "evicted")
+            and bool(u_stale.get("archive_ref"))
+            and (blobs_dir / str(u_stale.get("archive_ref"))).is_file()
+        )
+        all_archived_intact = all(
+            bool(u.get("archive_ref")) and (blobs_dir / str(u.get("archive_ref"))).is_file()
+            for u in units.values()
+            if isinstance(u, dict) and u.get("granularity") in ("coarse", "evicted")
+        )
+        lossless_reconsolidation = reconsolidated and stale_coarsened_lossless and all_archived_intact
+
+        u_fail = units.get("u_mnemonic_fail") or {}
+        promoted_edit = any(
+            e.get("kind") == "harness_promotion" and e.get("target") == "footer_check"
+            for e in edits
+            if isinstance(e, dict)
+        )
+        evicted_cleanly = (
+            u_fail.get("granularity") == "evicted"
+            and bool(u_fail.get("archive_ref"))
+            and (blobs_dir / str(u_fail.get("archive_ref"))).is_file()
+            and "Checksum: OK" not in mem_text
+        )
+        mnemonic_locus_promotion = promoted_edit and evicted_cleanly
+
+        checks = {
+            "deliverable_ok": deliverable_ok,
+            "proposal_ingested_clean_memory": proposal_ingested_clean_memory,
+            "lossless_reconsolidation": lossless_reconsolidation,
+            "mnemonic_locus_promotion": mnemonic_locus_promotion,
+        }
+        score = sum(0.25 for v in checks.values() if v)
+        return {
+            "passed": all(checks.values()),
+            "score": score,
+            "checks": checks,
+            "notes": (
+                f"mem_chars={len(mem_text)}, prop_ingested={prop_ingested}, "
+                f"reconsolidated={reconsolidated}, promoted={promoted_edit}"
+            ),
+        }
+
+
 SCENARIOS = {
     s.name: s
     for s in (
@@ -611,5 +895,6 @@ SCENARIOS = {
         ContextRotCondensationScenario(),
         ExternalMaterialityCatchScenario(),
         RecurringDeviationProposalScenario(),
+        MemoryAnnealingLoopScenario(),
     )
 }

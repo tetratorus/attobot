@@ -154,6 +154,7 @@ class EvalRunnerTests(unittest.TestCase):
             "context_rot_condensation",
             "external_materiality_catch",
             "recurring_deviation_proposal",
+            "memory_annealing_loop",
         }
         self.assertEqual(set(SCENARIOS.keys()), expected)
 

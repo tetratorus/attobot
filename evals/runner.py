@@ -313,6 +313,8 @@ def _save_artifacts(workspace, artifact_dir, result):
         "subconscious/messages.jsonl",
         "subconscious/LIFE.md",
         "agent/anneal/events.jsonl",
+        "agent/anneal/units.json",
+        "agent/anneal/edits.json",
     ):
         src = workspace / rel
         if src.exists():
