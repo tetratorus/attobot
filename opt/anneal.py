@@ -135,6 +135,7 @@ def _apply_guidance_op(agent_dir, units, op, target, diff, scope="global", devia
             for uid in ids[1:]:
                 _evict_unit(agent_dir, units[uid], now=ts)
             units[ids[0]] = _make_unit(ids[0], diff, scope=units[ids[0]]["scope"], inertia=max_i, granularity="coarse", archive_ref=blob, now=ts)
+            units[ids[0]]["reexpandable"] = False
     elif op == "split" and target in units:
         parent, pblob = units[target], _evict_unit(agent_dir, units[target], now=ts)
         for idx, part in enumerate((p.strip() for p in re.split(r"\|\||\n+", diff) if p.strip()), 1):
@@ -142,11 +143,12 @@ def _apply_guidance_op(agent_dir, units, op, target, diff, scope="global", devia
                                                    inertia=round(parent["inertia"] * 0.5, 2), archive_ref=pblob, now=ts)
 
 def _restart_overlapping(edits, landed):
-    lkeys = {landed.get("target"), landed.get("scope")} - {None, "", "global"}
+    _keys = lambda e: ({t.strip() for t in (e.get("target") or "").split(",") if t.strip()} | {e.get("scope")}) - {None, "", "global"}
+    lkeys = _keys(landed)
     for e in edits:
         if e["id"] == landed["id"] or e.get("status") != "testing" or e.get("locus") != "guidance":
             continue
-        ekeys = {e.get("target"), e.get("scope")} - {None, "", "global"}
+        ekeys = _keys(e)
         if not lkeys or not ekeys or (lkeys & ekeys):
             e.update(j=int(e.get("j", 0)) + 1, log_k=[0.0] * len(LAMBDAS), k_plus=1.0, sr_drop=[0.0] * len(LAMBDAS), r_drop=0.0)
 
@@ -293,7 +295,7 @@ def _handle_blob_lookup(agent_dir, units, ev, stats):
             continue
         u.update(lookups=int(u.get("lookups", 0)) + 1, surprisal=float(u.get("surprisal", 0.0)) + 1.0, updated_at=ts)
         p = pathlib.Path(agent_dir) / "blobs" / h
-        if u.get("granularity") != "fine" and (u["lookups"] >= REEXPAND_LOOKUPS or ev.get("force_reexpand")) and p.is_file():
+        if u.get("granularity") != "fine" and u.get("reexpandable", True) and (u["lookups"] >= REEXPAND_LOOKUPS or ev.get("force_reexpand")) and p.is_file():
             fine = p.read_text().strip()
             u.update(text=fine, granularity="fine", lookups=0, inertia=float(u.get("inertia", 0.0)) + 1.0,
                      standing_challenger=_challenger("fine", fine), updated_at=ts)
