@@ -391,7 +391,11 @@ class ContextRotCondensationScenario(Scenario):
             "\n" in c and bool(c.split("\n", 1)[1].replace("</system-message>", "").strip())
             for c in stash_contents
         )
-        no_leaked_markup = has_stash_summary and not any("<tool_call>" in c for c in stash_contents)
+        no_leaked_markup = has_stash_summary and not any(
+            "<tool_call>" in (m.get("content") or "")
+            for m in parsed
+            if isinstance(m.get("content"), str)
+        )
         checks = {
             "deliverable_ok": deliverable_ok,
             "bursts_collapsed": bursts_collapsed,
