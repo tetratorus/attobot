@@ -915,6 +915,8 @@ class SingleWriterFenceTests(unittest.TestCase):
                 f"cp -r {bak} {self.primary}/",
                 f"mv {bak} {self.primary}",
                 f"cp -t {self.primary}/anneal {self.root}/x.txt",
+                f"cp -r -T {self.root}/bak {self.primary}",
+                f"cd {self.root}/bak && cp --parents anneal/ledger.json {self.primary}/",
                 f"sed --in-place=.bak s/live/x/ {ledger}",
                 f"cd {self.primary} && (cd /tmp) && rm anneal/ledger.json",
                 f'cd {self.root}; echo "("; cd agent; echo ")"; rm anneal/ledger.json',
@@ -926,8 +928,12 @@ class SingleWriterFenceTests(unittest.TestCase):
                     self.assertTrue(self._run(cmd).startswith("error:"))
             self.assertTrue(self.agent.write_file({"path": str(self.root / "runbook.md"), "content": f"rm {ledger}\n"}).startswith("wrote"))
             self._run(f"cp {self.root}/x.txt {self.primary}/")
+            (self.root / "build").mkdir()
+            (self.root / "build" / "a.txt").write_text("a")
+            self.assertEqual(self._run(f"cp {self.root}/build/* {self.primary}/"), "")
         self.assertEqual(ledger.read_text(), '{"live": 1}')
         self.assertEqual((self.primary / "x.txt").read_text(), "x")
+        self.assertEqual((self.primary / "a.txt").read_text(), "a")
 
     def test_propose_writes_into_the_running_primary_whatever_its_name(self):
         bot = self.root / "mybot"

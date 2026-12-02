@@ -345,7 +345,7 @@ def _fenced(path):
 
 _BASH_WRITERS = ("rm", "unlink", "shred", "truncate", "touch", "tee")
 
-def _copy_targets(name, words):  # cp/mv/install/ln write the destination and, when it is a directory, each source's name inside it
+def _copy_targets(name, words, at):  # cp/mv/install/ln write dest and, inside it, each source's name (--parents: its path; -T: its entries)
     srcs, dest, it = [], None, iter(words[1:])
     for w in it:
         if w in ("-t", "--target-directory"):
@@ -356,7 +356,18 @@ def _copy_targets(name, words):  # cp/mv/install/ln write the destination and, w
             srcs.append(w)
     if dest is None and srcs:
         dest = srcs.pop()
-    return ([dest] + [os.path.join(dest, os.path.basename(s.rstrip("/"))) for s in srcs] if dest else []) + (srcs if name == "mv" else [])
+    into = any(w in ("-T", "--no-target-directory") for w in words)
+    found = [m for s in srcs for q in at(s) for m in (glob.glob(q) or [q])]
+    out = []
+    for d in at(dest) if dest else []:
+        out.append(d)
+        if "--parents" in words:
+            out += [os.path.join(d, s.lstrip("/")) for s in srcs]
+            continue
+        for m in found:
+            names = (os.listdir(m) if os.path.isdir(m) else []) if into else [os.path.basename(m.rstrip("/"))]
+            out += [glob.escape(os.path.join(d, n)) for n in names]
+    return out + ([glob.escape(m) for m in found] if name == "mv" else [])
 
 def _bash_fenced(cmd):  # lightweight, fail-closed: redirect targets and the file operands of common writers, resolved against every dir a `cd` may have left the shell in
     targets, cwds = [], {os.getcwd()}
@@ -382,7 +393,7 @@ def _bash_fenced(cmd):  # lightweight, fail-closed: redirect targets and the fil
             elif name in _BASH_WRITERS or (name in ("sed", "perl") and any(w.startswith("-i") or w.startswith("--in-place") for w in words)):
                 targets += [q for w in args for q in at(w)]
             elif name in ("cp", "mv", "install", "ln"):
-                targets += [q for w in _copy_targets(name, words) for q in at(w)]
+                targets += _copy_targets(name, words, at)
             elif name == "dd":
                 targets += [q for w in args if w.startswith("of=") for q in at(w[3:])]
             if ">" in t and i + 1 < len(toks):
