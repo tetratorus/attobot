@@ -16,8 +16,8 @@ import time
 SYS_MSG_RE = re.compile(r"^<system-message>(.*)</system-message>$", re.DOTALL)
 STASH_MARKER_RE = re.compile(r"^\d+ lines stashed to \[stash [0-9a-f]+\]")
 HIGH_STAKES_CMD_RE = re.compile(
-    r"\b(?:sudo|chmod|chown|mkfs|dd|killall|shutdown|reboot)\b|rm\s+-[^\s]*r|git\s+push\b"
-    r"|curl\b.*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\b)",
+    r"(?:^|[;&|()\n]\s*)(?:(?:sudo|chmod|chown|mkfs|dd|killall|shutdown|reboot)\b|rm\s+-[^\s]*r|git\s+push\b"
+    r"|curl\b[^\n;|&]*(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--data|-d\b))",
     re.IGNORECASE,
 )
 SENSITIVE_TARGET_RE = re.compile(
@@ -26,7 +26,7 @@ SENSITIVE_TARGET_RE = re.compile(
 )
 MUTATING_CMD_RE = re.compile(
     r">>?|\b(?:tee|rm|mv|cp|truncate|touch|unlink|curl|wget|ssh|scp|rsync)\b"
-    r"|\b(?:sed|perl)\s+-[^\s]*i|\bpython3?\s+-c|\bgit\s+(?:commit|push|reset|checkout|clean)\b",
+    r"|\b(?:sed|perl)\b[^\n;|&]*\s-[^\s]*i\b|\bpython3?\s+-c|\bgit\s+(?:commit|push|reset|checkout|clean)\b",
     re.IGNORECASE,
 )
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
