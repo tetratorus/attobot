@@ -34,7 +34,7 @@ STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&(])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&)
 CHECKABLE_CLAIM_RE = re.compile(r"[\d$€£%]|https?://|/|\\")
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
-    r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
+    r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)agent/(?:memory/|MEMORY\.md$)|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
 )
 
 
@@ -619,6 +619,10 @@ def compute_digest(
             out.append("  " + _summarize_msg(ln, m))
         if len(kept_msgs) > 20:
             out.append(f"  ... ({len(kept_msgs) - 20} earlier non-idle messages omitted)")
+    if any(n in _STAKES for n, _, _ in woke):
+        root = sorted(f.name for f in primary.resolve().parent.iterdir() if f.is_file() and not f.name.startswith("."))
+        if root:
+            out.append("Workspace root files (an outward act must follow any rules they state): " + ", ".join(root[:8]))
     kind_counts = {}
     for e in events:
         k = e.get("kind", "other")

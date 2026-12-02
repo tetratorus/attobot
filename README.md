@@ -121,7 +121,7 @@ The 4-chars-per-token heuristic over-counts base64 image content — safe direct
 
 ## Optional add-ons
 
-Anything under `opt/` is opt-in via the `opt` field in `config.json` (a list of paths relative to `opt/`, no `.py` suffix):
+Anything under `opt/` except `opt/hooks.py` is opt-in via the `opt` field in `config.json` (a list of paths relative to `opt/`, no `.py` suffix). `opt/hooks.py` is core: `agent.py` loads it in place for its fences, subconscious wake budget and annealing pass, and keeps it out of the prompt.
 
 ```json
 "opt": ["tools/ocr_image", "providers/anthropic"]

@@ -330,14 +330,14 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         _append_event(self.primary, {"kind": "trigger_cmd_error", "trigger": "check", "returncode": 1})
 
         with mock.patch.object(agent, "AGENT_DIR", str(self.primary)):
-            res = agent._maybe_run_anneal()
+            res = agent._x().run_anneal()
         self.assertIsNotNone(res)
         # Unmanaged MEMORY.md is NOT clobbered when no units exist yet
         self.assertEqual((self.primary / "MEMORY.md").read_text(), "- manual user note\n")
 
         # Subconscious skips primary writer hook
         with mock.patch.object(agent, "AGENT_DIR", str(self.sub)):
-            self.assertIsNone(agent._maybe_run_anneal())
+            self.assertIsNone(agent._x().run_anneal())
 
         # Concurrent run_pass calls under flock stay consistent
         errs = []
