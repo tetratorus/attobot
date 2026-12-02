@@ -25,11 +25,11 @@ SENSITIVE_TARGET_RE = re.compile(
     re.IGNORECASE,
 )
 MUTATING_CMD_RE = re.compile(
-    r">>?|\b(?:tee|rm|mv|cp|truncate|touch|unlink|curl|wget|ssh|scp|rsync)\b"
+    r">>?|\b(?:tee|rm|mv|cp|truncate|touch|unlink|patch|curl|wget|ssh|scp|rsync)\b"
     r"|\b(?:sed|perl)\b[^\n;|&]*\s-[^\s]*i\b|\bpython3?\s+-c|\bgit\s+(?:commit|push|reset|checkout|clean)\b",
     re.IGNORECASE,
 )
-STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&])")
+STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&(])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&)])")
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
     r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
