@@ -88,6 +88,8 @@ def load_ledger(path):
             el.update(state=s, I=float(arms[s].get("w", 0.0)), x=0.0)
         if key.startswith("unit:") and isinstance(el, dict) and "bits" not in el:  # a unit from before flips were priced
             el["bits"] = float(REGIME_BITS["F"] if el.get("owner_order") else FREE_BITS)
+        if key.startswith("unit:") and isinstance(el, dict) and "locus" not in el:
+            el["locus"] = _locus(el.get("I", 0.0))
     return data
 
 @contextlib.contextmanager
@@ -212,13 +214,18 @@ def _unit(L, uid):
     u = L.get(f"unit:{uid}") if uid else None
     return u if u and u.get("granularity") != "evicted" else None
 
+def _locus(I):
+    """A rule against its absence on its deviation's footprint (5.6), apart from its granularity: it starts holding the
+    bits the rule entered the prompt with."""
+    return {"state": "act", "I": float(I), "x": 0.0}
+
 def _make_unit(L, uid, text, scope="global", inertia=0.0, granularity="fine", archive_ref=None, owner_order=False, deviation_key=None, now=None, bits=None):
     """A unit holds the bits that carried it in; its flip costs its regime's b (an owner's text: scored text)."""
     ts = time.time() if now is None else float(now)
     bits = (REGIME_BITS["F"] if owner_order else FREE_BITS) if bits is None else bits
     u = L[f"unit:{uid}"] = {"state": "act" if granularity == "fine" else "rest", "I": float(inertia), "x": 0.0, "bits": float(bits), "id": uid, "text": text.strip(),
                             "scope": scope or "global", "granularity": granularity, "archive_ref": archive_ref, "owner_order": bool(owner_order),
-                            "deviation_key": deviation_key, "created_at": ts, "updated_at": ts}
+                            "deviation_key": deviation_key, "created_at": ts, "updated_at": ts, "locus": _locus(inertia)}
     return u
 
 def _reverse(u):
@@ -419,8 +426,8 @@ def _handle_deviation(agent_dir, L, ev, stats, emitted):
     for u in _live(L):
         if (u.get("deviation_key") != dev_key and u.get("id") != dev_key) or ts <= float(u.get("created_at", 0.0)):
             continue
-        loc = element(u, "locus", I=inertia(u))  # the rule against its absence, apart from its granularity's heat
-        if settle(u, "locus", 0.0, arm="act", bits=REGIME_BITS["D"])["turn"] != "switch":
+        loc = u["locus"]
+        if settle(u, "locus", 0.0, arm=loc["state"], bits=REGIME_BITS["D"])["turn"] != "switch":
             continue
         blob = _evict_unit(agent_dir, u, now=ts)
         rat = f"Mnemonic failure: '{u['id']}' rendered while '{dev_key}' recurred until its absence won ({inertia(loc):.1f} bits)."
@@ -435,6 +442,8 @@ def _handle_blob_lookup(agent_dir, L, ev, stats):
     h, ts = (ev.get("hash") or "").strip(), float(ev.get("ts") or time.time())
     for key, u in (list(L.items()) if h else ()):
         if key.startswith("unit:") and u.get("archive_ref") == h and (p := _archive_of(agent_dir, u)) and _lost(L, u):
+            if u.get("granularity") == "evicted" and u["locus"]["state"] == "rest":  # back in the prompt: rule vs absence anew
+                u["locus"] = _locus(inertia(u))
             u.update(state="act", x=0.0, text=p.read_text().strip(), granularity="fine", updated_at=ts)
             stats["reexpanded"] += 1
 

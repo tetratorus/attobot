@@ -343,6 +343,28 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertAlmostEqual(u["x"], math.log2(1.5))
         self.assertAlmostEqual(u["locus"]["x"], math.log2(1.5))
 
+    def test_a_rule_lookups_bring_back_competes_for_its_locus_anew_whatever_the_order(self):
+        blob = anneal._archive_blob(self.primary, "Always append Checksum: OK to release manifests, then re-run the footer check.")
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "units.json").write_text(json.dumps({u: {"text": "Append Checksum: OK.", "inertia": 0.0, "granularity": "coarse", "archive_ref": blob,
+                                                         "deviation_key": f"check_{u}", "created_at": 0.0} for u in ("a", "b")}))
+        _append_event(self.primary, {"kind": "blob_lookup", "hash": blob, "ts": 1.0})  # re-expands both, banking 0.585 bits each
+        _append_event(self.primary, {"kind": "deviation", "deviation_key": "check_a", "ts": 2.0})
+        stats = anneal.run_pass(self.primary)
+        self.assertEqual((stats["reexpanded"], stats["promotions"]), (2, 1))  # the lookup never raised a's locus bar above log2(1)
+        self.assertEqual(_units(self.primary)["a"]["granularity"], "evicted")
+        for i in range(2):  # two lookups clear log2(1 + 0.585): a comes back and its locus restarts at act
+            _append_event(self.primary, {"kind": "blob_lookup", "hash": blob, "ts": 3.0 + i / 2})
+        stats = anneal.run_pass(self.primary)
+        a = _units(self.primary)["a"]
+        self.assertEqual((stats["reexpanded"], a["granularity"], a["locus"]["state"]), (1, "fine", "act"))
+        self.assertAlmostEqual(anneal.inertia(a["locus"]), anneal.inertia(a))
+        for i in range(2):
+            _append_event(self.primary, {"kind": "deviation", "deviation_key": "check_a", "ts": 4.0 + i})
+        self.assertEqual(anneal.run_pass(self.primary)["promotions"], 1)  # the restored rule loses its locus again
+        self.assertEqual(_units(self.primary)["a"]["granularity"], "evicted")
+
     def test_bidirectional_granularity_memory_pressure_merge_split_and_reconsolidation(self):
         t0 = time.time() - 10
         pdir = self.primary / "anneal" / "proposals"
