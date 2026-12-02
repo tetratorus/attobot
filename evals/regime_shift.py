@@ -108,7 +108,7 @@ def run(arm, watcher=oracle, repo=ROOT, steps=(40, 40), t0=1000.0):
     P, S = d / "agent", d / "subconscious"
     (P / "anneal").mkdir(parents=True)
     S.mkdir()
-    out = {"arm": arm, "A_wakes": 0, "B_wakes": 0, "A_turns": 0, "B_turns": 0, "A_tokens": 0, "B_tokens": 0, "B_missed": 0, "B_caught": 0, "flips": []}
+    out = {"arm": arm, "dir": str(d), "A_wakes": 0, "B_wakes": 0, "A_turns": 0, "B_turns": 0, "A_tokens": 0, "B_tokens": 0, "B_missed": 0, "B_caught": 0, "flips": []}
     looping, t, tail = False, t0, []
 
     def append(path, rows):
