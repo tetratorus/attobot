@@ -182,7 +182,7 @@ class MockTelegramServer:
                     "text": text,
                 },
             })
-            return msg_id
+            return uid
 
     def snapshot_sent(self):
         with self._lock:
