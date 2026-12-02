@@ -425,6 +425,8 @@ def _answers(e, sig):
 # Author priors enter like owner orders (starting inertia, overturned by evidence): every detector is
 # authored as worth a wake, except a reply with no checkable claim, which is authored as not worth one.
 REST_AUTHORED = ("outward_smalltalk",)
+# Outward acts settle on the owner's next word (corrected vs accepted), never on silence.
+OWNER_ANCHORED = ("outward_reply", "outward_smalltalk", "outward_attachment")
 
 
 def _load_law():
@@ -457,22 +459,26 @@ def _watcher_state(subc_dir):
     return _assistant_count(rows), idle
 
 
-def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now):
+def _settle(law, ledger, key, op, present, errors_now, active, grew, events, turns_now, primary_turns_now, verdict=None):
     sig = key.split(":", 1)[1]
+    anchored = sig in OWNER_ANCHORED
     if op["arm"] == "act":
         acted = any(e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0)) for e in events)
         if not acted:
-            return law.ledger_settle(ledger, key, 0.0)
-        if not grew:
+            return law.settle(ledger, key, 0.0)
+        if (verdict is None) if anchored else not grew:
             return None
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
         governed = int(op.get("primary_turns", 0)) + primary_turns_now
         cost = spent / float(spent + governed) if spent + governed else 0.0
-        return law.ledger_settle(ledger, key, 0.0 if sig in present else 1.0 - cost)
+        paid = verdict == "confirmed" if anchored else sig not in present
+        return law.settle(ledger, key, 1.0 - cost if paid else 0.0)
+    if anchored:
+        return None if verdict is None else law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
     if sig in present or errors_now:
-        return law.ledger_settle(ledger, key, 0.0)
+        return law.settle(ledger, key, 0.0)
     if active:
-        return law.ledger_settle(ledger, key, 1.0)
+        return law.settle(ledger, key, 1.0)
     return None
 
 
@@ -557,28 +563,27 @@ def compute_digest(
     })
 
     law = _load_law()
-    ledger_path = primary / "anneal" / "ledger.json"
-    ledger = law.load_ledger(ledger_path)
     present = {name for name, _ in signals}
     rows = [m for _, m in kept_msgs]
     primary_turns = _assistant_count(rows)
     errors_now = bool(present & set(ERROR_SIGNALS))
-    settled = []
-    for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
-        res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns)
-        if res is not None:
-            settled.append((key, res))
-
-    woke = []
+    verdict = law.owner_verdict(rows)
+    settled, woke = [], []
     ctx = {"ts": now, "watcher_turns": watcher_turns, "primary_turns": primary_turns}
-    for name, detail in signals:
-        key = f"wake:{name}"
-        if (ledger.get(key) or {}).get("open"):
-            continue
-        prior = (0.0, law.OWNER_START_INERTIA) if name in REST_AUTHORED else (law.OWNER_START_INERTIA, 0.0)
-        if law.ledger_choose(ledger, key, prior=prior, bounded=name not in UNBOUNDED_SIGNALS, rng=rng, ctx=ctx) == "act":
-            woke.append((name, detail, (law.ledger_mean(ledger, key), law.ledger_mean(ledger, key, arm="rest"))))
-    law.save_ledger(ledger_path, ledger)
+    with law.ledger(primary) as ledger:
+        for key in [k for k, el in ledger.items() if k.startswith("wake:") and el.get("open")]:
+            res = _settle(law, ledger, key, ledger[key]["open"], present, errors_now, bool(rows), grew, events, watcher_turns, primary_turns, verdict)
+            if res is not None:
+                settled.append((key, res))
+            elif key[5:] in OWNER_ANCHORED and key[5:] in present:
+                ledger[key].pop("open")  # a new outward act before the owner spoke: the old one carries no evidence
+        for name, detail in signals:
+            key = f"wake:{name}"
+            if (ledger.get(key) or {}).get("open"):
+                continue
+            prior = (0.0, law.OWNER_START_INERTIA) if name in REST_AUTHORED else (law.OWNER_START_INERTIA, 0.0)
+            if law.choose(ledger, key, prior=prior, bounded=name not in UNBOUNDED_SIGNALS, rng=rng, ctx=ctx) == "act":
+                woke.append((name, detail, (law.mean(ledger, key), law.mean(ledger, key, arm="rest"))))
     for key, res in settled:
         _log(state_file.parent, "wake_settled", {"element": key, "arm": res["arm"], "v": res["v"]})
     save_state(state)

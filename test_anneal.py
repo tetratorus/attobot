@@ -25,6 +25,16 @@ anneal = _load_mod("opt_anneal_test", "opt/anneal.py")
 propose = _load_mod("opt_propose_test", "opt/tools/propose.py")
 
 
+def _units(agent_dir):
+    ledger = json.loads((pathlib.Path(agent_dir) / "anneal" / "ledger.json").read_text())
+    return {k[5:]: el for k, el in ledger.items() if k.startswith("unit:")}
+
+
+def _edits(agent_dir):
+    ledger = json.loads((pathlib.Path(agent_dir) / "anneal" / "ledger.json").read_text())
+    return [el for k, el in ledger.items() if k.startswith("edit:")]
+
+
 def _append_event(agent_dir, ev):
     p = pathlib.Path(agent_dir) / "anneal" / "events.jsonl"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -70,9 +80,9 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual(stats["proposals_ingested"], 3)
         self.assertEqual(list((self.primary / "anneal" / "proposals").glob("*.json")), [])
 
-        edits_state = json.loads((self.primary / "anneal" / "edits.json").read_text())
-        self.assertEqual(len(edits_state["edits"]), 2)
-        e1, e2 = edits_state["edits"]
+        edits = _edits(self.primary)
+        self.assertEqual(len(edits), 2)
+        e1, e2 = edits
         self.assertEqual(e1["support_count"], 2)
 
         t0 = e1["registered_at"]
@@ -82,8 +92,8 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         _append_event(self.primary, {"kind": "observation", "edit_id": e1["id"], "Z": 1.0, "ts": t0 + 1, "occasion_id": "noop",
                                      "prompt_hash": "abc", "incumbent_hash": "abc"})
         anneal.run_pass(self.primary)
-        e1_mid = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"][0]
-        self.assertEqual(e1_mid["n_obs"], 0)
+        e1_mid = _edits(self.primary)[0]
+        self.assertEqual(anneal.n(e1_mid["act"]), 0)
 
         # Feed fresh decisive picks in Regime P (d=3 -> threshold 2^2 * 1 * 2 = 8)
         for i in range(6):
@@ -95,16 +105,16 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         stats2 = anneal.run_pass(self.primary)
         self.assertEqual(stats2["accepted"], 1)
 
-        edits_after = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        edits_after = _edits(self.primary)
         self.assertEqual(edits_after[0]["status"], "accepted")
-        # Overlapping sibling edit must restart (j incremented, k_plus reset)
+        # Overlapping sibling edit must restart (j incremented, its candidate arm's evidence and heat reset)
         self.assertEqual(edits_after[1]["j"], 1)
-        self.assertEqual(edits_after[1]["k_plus"], 1.0)
+        self.assertEqual(edits_after[1]["act"], anneal._arm())
 
         mem = (self.primary / "MEMORY.md").read_text()
         self.assertIn("Always run unit tests before deploying production services.", mem)
         # Clean prompt invariant: zero metadata in MEMORY.md
-        for forbidden in ("inertia", "surprisal", "standing_challenger", "k_plus", "deploy-checks"):
+        for forbidden in ("inertia", "surprisal", "ship", "deploy-checks"):
             self.assertNotIn(forbidden, mem)
 
     def test_early_drop_and_null_control_stay_quiet(self):
@@ -127,10 +137,11 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         stats = anneal.run_pass(self.primary)
         self.assertEqual(stats["rejected"], 1)
         self.assertEqual(stats["accepted"], 0)
-        edits = {e["id"]: e for e in json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]}
+        edits = {e["id"]: e for e in _edits(self.primary)}
         self.assertEqual(edits["bad-edit"]["status"], "rejected")
         self.assertEqual(edits["null-edit"]["status"], "testing")
-        self.assertLess(edits["null-edit"]["k_plus"], 1.0)
+        # The null edit's candidate arm stays below its own null expectation (K+ < 1): no evidence either way
+        self.assertLess(sum(edits["null-edit"]["act"]["up"]) / len(anneal.LAMBDAS), 1.0)
 
     def test_antifragile_physics_surprisal_attention_inertia_and_standing_challenger(self):
         t0 = time.time() - 10
@@ -147,21 +158,21 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         for i in range(7):
             _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": 0.8, "regime": "P", "ts": t0 + 1 + i})
         anneal.run_pass(self.primary)
-        u1 = json.loads((self.primary / "anneal" / "units.json").read_text())["u1"]
-        self.assertGreaterEqual(u1["inertia"], 7.0)
+        u1 = _units(self.primary)["u1"]
+        self.assertGreaterEqual(anneal.inertia(u1), 7.0)
         self.assertAlmostEqual(anneal.pace_layer(u1), 3.0, places=2)
 
         # Surprise raises attention regardless of high inertia (decoupled attention vs inertia)
         _append_event(self.primary, {"kind": "surprisal", "unit_id": "u1", "weight": 5.0, "ts": t0 + 20})
         anneal.run_pass(self.primary)
-        u1 = json.loads((self.primary / "anneal" / "units.json").read_text())["u1"]
+        u1 = _units(self.primary)["u1"]
         self.assertEqual(anneal.attention_weight(u1), 6.0)
 
         # Sustained losses cause standing challenger to win and coarsen -> then evict to 0 tokens
         for i in range(15):
             _append_event(self.primary, {"kind": "observation", "unit_id": "u1", "Z": -0.95, "regime": "P", "ts": t0 + 30 + i})
         stats = anneal.run_pass(self.primary)
-        u1 = json.loads((self.primary / "anneal" / "units.json").read_text())["u1"]
+        u1 = _units(self.primary)["u1"]
         self.assertIn(u1["granularity"], ("coarse", "evicted"))
         self.assertTrue(u1["archive_ref"])
         self.assertTrue((self.primary / "blobs" / u1["archive_ref"]).is_file())
@@ -175,8 +186,8 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             "text": "Always keep external emails under three sentences.", "ts": t0,
         })
         anneal.run_pass(self.primary)
-        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
-        self.assertEqual(u["inertia"], anneal.OWNER_START_INERTIA)
+        u = _units(self.primary)["style"]
+        self.assertEqual(anneal.inertia(u), anneal.OWNER_START_INERTIA)
         self.assertEqual(u["surprisal"], 0.0)
 
         # Confirming order: zero surprisal, raises inertia
@@ -185,8 +196,8 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             "text": "Always keep external emails under three sentences.", "ts": t0 + 1,
         })
         anneal.run_pass(self.primary)
-        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
-        self.assertEqual(u["inertia"], anneal.OWNER_START_INERTIA * 2)
+        u = _units(self.primary)["style"]
+        self.assertEqual(anneal.inertia(u), anneal.OWNER_START_INERTIA * 2)
         self.assertEqual(u["surprisal"], 0.0)
 
         # Clashing order against high-inertia memory -> pushback, no silent overwrite
@@ -196,10 +207,10 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         })
         stats = anneal.run_pass(self.primary)
         self.assertEqual(stats["pushbacks"], 1)
-        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
+        u = _units(self.primary)["style"]
         self.assertIn("under three sentences", u["text"])
         self.assertGreater(u["surprisal"], 0.0)
-        edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        edits = _edits(self.primary)
         self.assertTrue(any(e.get("kind") == "owner_pushback" and e.get("status") == "pending_pushback" for e in edits))
 
         # Split resolution keeps old rule and adds scoped rule
@@ -208,15 +219,15 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             "text": "Write detailed monthly updates for investors.", "ts": t0 + 3,
         })
         anneal.run_pass(self.primary)
-        units = json.loads((self.primary / "anneal" / "units.json").read_text())
+        units = _units(self.primary)
         self.assertIn("style__investors", units)
         self.assertIn("under three sentences", units["style"]["text"])
 
         # Back-off resolution boosts inertia
-        old_i = units["style"]["inertia"]
+        old_i = anneal.inertia(units["style"])
         _append_event(self.primary, {"kind": "owner_order", "target": "style", "resolution": "back_off", "ts": t0 + 4})
         anneal.run_pass(self.primary)
-        self.assertGreater(json.loads((self.primary / "anneal" / "units.json").read_text())["style"]["inertia"], old_i)
+        self.assertGreater(anneal.inertia(_units(self.primary)["style"]), old_i)
 
         # Override resolution replaces text and archives old text to blobs/
         _append_event(self.primary, {
@@ -224,7 +235,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             "text": "Use structured five-bullet briefs for external emails.", "ts": t0 + 5,
         })
         anneal.run_pass(self.primary)
-        u = json.loads((self.primary / "anneal" / "units.json").read_text())["style"]
+        u = _units(self.primary)["style"]
         self.assertEqual(u["text"], "Use structured five-bullet briefs for external emails.")
         self.assertTrue((self.primary / "blobs" / u["archive_ref"]).is_file())
 
@@ -245,7 +256,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertNotIn("WARNING: MEMORY.md is too large", mem)
         self.assertGreaterEqual(stats["coarsened"], 1)
 
-        units = json.loads((self.primary / "anneal" / "units.json").read_text())
+        units = _units(self.primary)
         coarsened = next(u for u in units.values() if u["granularity"] == "coarse")
         blob_hash = coarsened["archive_ref"]
         blob_path = self.primary / "blobs" / blob_hash
@@ -260,9 +271,9 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
 
         stats_re = anneal.run_pass(self.primary, memory_limit=10000)
         self.assertEqual(stats_re["reexpanded"], 1)
-        units_re = json.loads((self.primary / "anneal" / "units.json").read_text())
+        units_re = _units(self.primary)
         self.assertEqual(units_re[coarsened["id"]]["granularity"], "fine")
-        self.assertGreater(units_re[coarsened["id"]]["inertia"], coarsened["inertia"])
+        self.assertGreater(anneal.inertia(units_re[coarsened["id"]]), anneal.inertia(coarsened))
 
         # Explicit merge and split operations
         (pdir / "5-merge.json").write_text(json.dumps({
@@ -275,7 +286,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             "rationale": "edge case", "regime": "D", "verified": True,
         }))
         anneal.run_pass(self.primary, memory_limit=10000)
-        units_ms = json.loads((self.primary / "anneal" / "units.json").read_text())
+        units_ms = _units(self.primary)
         self.assertEqual(units_ms["rule1"]["granularity"], "evicted")
         self.assertEqual(units_ms["rule0"]["granularity"], "coarse")
         self.assertTrue((self.primary / "blobs" / units_ms["rule0"]["archive_ref"]).is_file())
@@ -301,11 +312,11 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
 
         stats = anneal.run_pass(self.primary)
         self.assertEqual(stats["promotions"], 1)
-        u = json.loads((self.primary / "anneal" / "units.json").read_text())["bash-casing"]
+        u = _units(self.primary)["bash-casing"]
         self.assertEqual(u["granularity"], "evicted")
         self.assertNotIn("always call BASH in uppercase", (self.primary / "MEMORY.md").read_text())
 
-        edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        edits = _edits(self.primary)
         promos = [e for e in edits if e.get("kind") == "harness_promotion"]
         self.assertEqual(len(promos), 1)
         self.assertEqual(promos[0]["locus"], "harness")
@@ -341,7 +352,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(errs, [])
-        units = json.loads((self.primary / "anneal" / "units.json").read_text())
+        units = _units(self.primary)
         # 5 owner orders + 1 bootstrapped pre-existing manual note from MEMORY.md
         self.assertEqual(len(units), 6)
         self.assertIn("manual user note", (self.primary / "MEMORY.md").read_text())
@@ -358,7 +369,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "No AI.", "ts": t0 + 1})
         stats = anneal.run_pass(self.primary)
         self.assertEqual(stats["pushbacks"], 0)
-        self.assertEqual(json.loads((self.primary / "anneal" / "units.json").read_text())["tone"]["inertia"], anneal.OWNER_START_INERTIA * 2)
+        self.assertEqual(anneal.inertia(_units(self.primary)["tone"]), anneal.OWNER_START_INERTIA * 2)
 
         # Opposite proposals with high lexical overlap (>=0.75 Jaccard) must NOT merge as duplicates
         pdir = self.primary / "anneal" / "proposals"
@@ -384,7 +395,7 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
             "diff": "Use -V.", "rationale": "r", "regime": "P",
         }))
         anneal.run_pass(self.primary)
-        edits = json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"]
+        edits = _edits(self.primary)
         self.assertEqual(len([e for e in edits if e["target"] == "ci"]), 2)
         self.assertEqual(len([e for e in edits if e["target"] == "cli-flag"]), 2)
 
@@ -410,14 +421,14 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         anneal.run_pass(self.primary)
         (pdir / "7-merge.json").write_text(json.dumps({"id": "mAB", "ts": t0 + 17, "locus": "guidance", "op": "merge", "target": "uA,uB", "diff": "Merged AB rule.", "rationale": "r", "regime": "D", "verified": True}))
         anneal.run_pass(self.primary)
-        trial = next(e for e in json.loads((self.primary / "anneal" / "edits.json").read_text())["edits"] if e["id"] == "trial-uB")
+        trial = next(e for e in _edits(self.primary) if e["id"] == "trial-uB")
         self.assertEqual(trial["j"], 1)
-        mblob = json.loads((self.primary / "anneal" / "units.json").read_text())["uA"]["archive_ref"]
+        mblob = _units(self.primary)["uA"]["archive_ref"]
         _append_event(self.primary, {"kind": "blob_lookup", "hash": mblob, "ts": t0 + 18})
         _append_event(self.primary, {"kind": "blob_lookup", "hash": mblob, "ts": t0 + 19})
         stats_ml = anneal.run_pass(self.primary)
         self.assertEqual(stats_ml["reexpanded"], 0)
-        self.assertEqual(json.loads((self.primary / "anneal" / "units.json").read_text())["uA"]["text"], "Merged AB rule.")
+        self.assertEqual(_units(self.primary)["uA"]["text"], "Merged AB rule.")
 
 
 
@@ -429,7 +440,7 @@ class UnifiedLedgerTests(unittest.TestCase):
         spec.loader.exec_module(sd)
         law, ledger = sd._load_law(), {}
         for sig in ("tool_loop", "outward_attachment"):
-            law.ledger_choose(ledger, "wake:" + sig, prior=(8.0, 0.0), bounded=False, ctx={"ts": 1.0})
+            law.choose(ledger, "wake:" + sig, prior=(8.0, 0.0), bounded=False, ctx={"ts": 1.0})
         ev = [{"ts": 2.0, "kind": "nudge", "materiality": "loop_break"}]
         res = {sig: sd._settle(law, ledger, "wake:" + sig, ledger["wake:" + sig]["open"], set(), False, True, True, ev, 0, 1)
                for sig in ("tool_loop", "outward_attachment")}
@@ -442,9 +453,9 @@ class UnifiedLedgerTests(unittest.TestCase):
     def _run(self, ledger, key, world, n, rng, prior=(8.0, 0.0)):
         acts = 0
         for _ in range(n):
-            arm = self.law.ledger_choose(ledger, key, prior=prior, rng=rng)
+            arm = self.law.choose(ledger, key, prior=prior, rng=rng)
             acts += arm == "act"
-            self.law.ledger_settle(ledger, key, world(arm, rng))
+            self.law.settle(ledger, key, world(arm, rng))
         return acts
 
     def test_noop_wakes_teach_rest_and_failures_teach_waking_again(self):
@@ -470,20 +481,206 @@ class UnifiedLedgerTests(unittest.TestCase):
         self.assertTrue(80 < acts < 320)
         el = {"act": self.law._arm(0, 100), "rest": self.law._arm(100, 0)}
         ledger["wake:fence"] = el
-        self.assertEqual(self.law.ledger_choose(ledger, "wake:fence", bounded=False, rng=rng), "act")
+        self.assertEqual(self.law.choose(ledger, "wake:fence", bounded=False, rng=rng), "act")
 
     def test_settle_without_open_occasion_is_noop_and_reheat_restarts_counts(self):
         ledger = {}
-        self.assertIsNone(self.law.ledger_settle(ledger, "wake:y", 1.0))
-        self.law.ledger_choose(ledger, "wake:y", prior=(0.0, 0.0))
-        res = self.law.ledger_settle(ledger, "wake:y", 1.0)
+        self.assertIsNone(self.law.settle(ledger, "wake:y", 1.0))
+        self.law.choose(ledger, "wake:y", prior=(0.0, 0.0))
+        res = self.law.settle(ledger, "wake:y", 1.0)
         self.assertEqual(res["v"], 1.0)
         arm = ledger["wake:y"][res["arm"]]
         arm["up"] = [1e9] * len(arm["up"])
-        self.law.ledger_choose(ledger, "wake:y", prior=(0.0, 0.0), rng=type("R", (), {"betavariate": lambda self, a, b: a / (a + b)})())
-        out = self.law.ledger_settle(ledger, "wake:y", 1.0)
+        self.law.choose(ledger, "wake:y", prior=(0.0, 0.0), rng=type("R", (), {"betavariate": lambda self, a, b: a / (a + b)})())
+        out = self.law.settle(ledger, "wake:y", 1.0)
         arm = ledger["wake:y"][out["arm"]]
         self.assertEqual((arm["w"], arm["l"]), (1.0, 0.0))
+
+
+_MEAN = type("MeanDraw", (), {"betavariate": lambda self, a, b: a / (a + b)})()
+
+
+class OneElementEngineTests(unittest.TestCase):
+    """Wakes, guidance units, granularity pairs, edits, escalations and fences are one Element under one law."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.primary, self.sub = self.root / "agent", self.root / "subconscious"
+        self.primary.mkdir()
+        self.sub.mkdir()
+        self.law = _load_mod("anneal_one_law", "opt/anneal.py")
+        self.sd = _load_mod("sd_one_law", "opt/subconscious/surprisal_digest.py")
+        self.escalate = _load_mod("escalate_one_law", "opt/tools/escalate.py")
+        self.state = self.sub / ".surprisal_state.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _ledger(self):
+        return json.loads((self.primary / "anneal" / "ledger.json").read_text())
+
+    def _say(self, *msgs):
+        with (self.primary / "messages.jsonl").open("a") as f:
+            for role, content in msgs:
+                f.write(json.dumps({"role": role, "content": content}) + "\n")
+
+    def _digest(self, now):
+        return self.sd.compute_digest(primary_dir=str(self.primary), state_path=str(self.state), now=now, rng=_MEAN)
+
+    def _escalate(self, name):
+        with mock.patch.object(agent, "AGENT_DIR", str(self.sub)), \
+             mock.patch.dict(agent.CFG, {"primary_dir": str(self.primary)}), \
+             mock.patch("random.betavariate", _MEAN.betavariate):
+            return self.escalate.run({"name": name, "message": "alert", "evidence": "LIFE.md:1"})
+
+    # 1. One store, one Element
+    def test_every_adaptive_part_is_an_element_in_one_ledger(self):
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Keep replies short.", "ts": 1.0})
+        pdir = self.primary / "anneal" / "proposals"
+        pdir.mkdir(parents=True)
+        (pdir / "1.json").write_text(json.dumps({"id": "e1", "ts": 2.0, "locus": "guidance", "op": "add", "target": "t",
+                                                 "diff": "Cite sources.", "rationale": "r", "regime": "P"}))
+        anneal.run_pass(self.primary)
+        self._say(("user", "[telegram 1] price?"), ("assistant", "It is $99/month."))
+        self.assertIn("outward_reply", self._digest(1000.0))
+        self.assertIn("created", self._escalate("runway"))
+        ledger = self._ledger()
+        kinds = {k.split(":", 1)[0] for k in ledger if ":" in k}
+        self.assertEqual(kinds, {"unit", "edit", "wake", "escalate"})
+        for key, el in ledger.items():
+            if ":" in key:
+                self.assertEqual({k: sorted(el[k]) for k in ("act", "rest")}, {k: ["down", "l", "up", "w"] for k in ("act", "rest")}, key)
+        view = self.primary / "anneal" / "units.json"  # older readers get a view; the ledger stays the one store
+        self.assertEqual(set(json.loads(view.read_text())), {k[5:] for k in ledger if k.startswith("unit:")})
+        view.write_text("{}")
+        anneal.run_pass(self.primary)
+        self.assertLessEqual(ledger.keys(), self._ledger().keys())
+        self.assertEqual((self.primary / "MEMORY.md").read_text(), "- Keep replies short.\n")
+
+    def test_older_units_and_edits_files_are_adopted_into_the_ledger(self):
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        blob = anneal._archive_blob(self.primary, "Drain blue, then green, then reset staging.")
+        (adir / "units.json").write_text(json.dumps({"u1": {"text": "Cite sources.", "inertia": 3.0, "granularity": "fine"},
+                                                     "u2": {"text": "Drain, reset.", "inertia": 1.0, "granularity": "coarse", "archive_ref": blob, "lookups": 1}}))
+        (adir / "events.jsonl").write_text(json.dumps({"kind": "blob_lookup", "hash": blob, "ts": 5.0}) + "\n")
+        (adir / "edits.json").write_text(json.dumps({"edits": [{"id": "e9", "target": "u1", "status": "accepted"}]}))
+        anneal.run_pass(self.primary)
+        ledger = self._ledger()
+        self.assertEqual(anneal.inertia(ledger["unit:u1"]), 3.0)
+        self.assertEqual(ledger["edit:e9"]["status"], "accepted")
+        self.assertEqual((ledger["unit:u2"]["granularity"], ledger["unit:u2"]["text"]), ("fine", "Drain blue, then green, then reset staging."))
+        self.assertGreater(anneal.inertia(ledger["unit:u2"]), 1.0)  # the counted lookup and the new one both re-expand it
+        old = {"wake:x": {"act": {"w": 1.0, "l": 0.0, "sr": 0.0}, "rest": {"w": 0.0, "l": 0.0, "sr": 0.0}, "open": {"arm": "act"}}}
+        anneal.save_ledger(adir / "ledger.json", old)  # a ledger and a digest copied before the one-element engine
+        self.assertIn("unit:u2", anneal.load_ledger(adir / "ledger.json"))  # it writes only its wake: elements
+        self.assertEqual(anneal.ledger_settle(anneal.load_ledger(adir / "ledger.json"), "wake:x", 1.0)["arm"], "act")
+        self.assertIn("- Cite sources.", (self.primary / "MEMORY.md").read_text())
+
+    def test_switching_cost_is_hysteresis_and_free_elements_draw(self):
+        L = {}
+        unit = self.law.element(L, "unit:x", prior=(0.0, 0.0), ship="act")
+        unit["rest"]["w"] = 100.0  # the reverse looks far better, but a shipped arm is only left on evidence
+        free = self.law.element(L, "wake:x", prior=(0.0, 0.0))
+        free["rest"]["w"] = 100.0
+        self.assertEqual(self.law.choose(L, "unit:x", rng=_MEAN), "act")
+        self.assertEqual(self.law.choose(L, "wake:x", rng=_MEAN), "rest")
+        self.assertEqual(self.law.choose(L, "wake:x", bounded=False, rng=_MEAN), "act")  # a fence never draws its reverse
+        k = next(i for i in range(1, 20) if self.law._duel(L, "unit:x", -0.9, "act", bits=3)["turn"] == "down")
+        self.assertGreater(k, 2)
+        self.assertEqual(L["unit:x"]["ship"], "rest")
+        self.assertEqual(self.law.inertia(L["unit:x"]), 100.0 + k)  # the winner inherits the element's evidence
+
+    def test_null_candidates_stay_below_the_switching_bar(self):
+        import random
+        rng, L, accepted = random.Random(3), {}, 0
+        for i in range(100):
+            key = f"edit:null{i}"
+            self.law.element(L, key, prior=(0.0, 0.0), ship="rest", bits=3, j=0)
+            for _ in range(200):
+                if self.law._duel(L, key, max(-1.0, min(1.0, rng.gauss(0.0, 0.4))), "act")["turn"] == "up":
+                    accepted += 1
+                    break
+        self.assertLessEqual(accepted, 100 / 2 ** 3)  # Ville: a candidate tested once hardens with probability <= 2^-bits
+
+    def test_granularity_pair_coarsens_under_losses_and_reexpands_on_lookups(self):
+        text = "Use concise bullet summaries for weekly reports — include metric deltas, owners, and next blockers clearly."
+        _append_event(self.primary, {"kind": "owner_order", "target": "u", "text": text, "ts": 1.0})
+        for i in range(20):
+            _append_event(self.primary, {"kind": "observation", "unit_id": "u", "Z": -0.95, "regime": "P", "ts": 2.0 + i})
+            anneal.run_pass(self.primary)
+            if (u := _units(self.primary)["u"])["granularity"] != "fine":
+                break
+        self.assertEqual((u["granularity"], u["ship"]), ("coarse", "rest"))
+        before = anneal.inertia(u)
+        self.assertGreater(before, anneal.OWNER_START_INERTIA)
+        for i in range(2):
+            _append_event(self.primary, {"kind": "blob_lookup", "hash": u["archive_ref"], "ts": 30.0 + i})
+        self.assertEqual(anneal.run_pass(self.primary)["reexpanded"], 1)
+        u = _units(self.primary)["u"]
+        self.assertEqual((u["granularity"], u["ship"], u["text"]), ("fine", "act", text))
+        self.assertGreater(anneal.inertia(u), before)
+
+    # 2. Escalation is an escalate:<kind> element, not a cooldown
+    def test_escalations_the_owner_ignores_are_held_and_answered_ones_keep_firing(self):
+        self.assertNotIn("cooldown", (pathlib.Path(__file__).parent / "opt/tools/escalate.py").read_text())
+        results = [self._escalate(f"runway{i}") for i in range(12)]
+        self.assertTrue(results[0].startswith("created"))
+        held = next(i for i, r in enumerate(results) if r.startswith("held:"))
+        self.assertGreater(held, 1)
+        self.assertTrue(self._escalate("billing").startswith("created"))  # another kind keeps its own record
+        self.assertTrue(self._escalate("deploy").startswith("created"))
+        self.assertTrue(self._escalate("deploy").startswith("pending:"))  # an undelivered alert is never overwritten
+        (self.primary / "triggers" / "escalate-deploy.json").unlink()  # delivered
+        self._say(("user", "[telegram 5] got it, topping up now"))
+        self.assertTrue(self._escalate("deploy").startswith("created"))
+        self.assertEqual((self._ledger()["escalate:deploy"]["act"]["w"], self._ledger()["escalate:deploy"]["act"]["l"]), (9.0, 0.0))
+        (self.primary / "triggers" / "escalate-deploy.json").unlink()
+        self._say(("user", "[telegram 6] stop pinging me about deploys"))
+        self._escalate("deploy")
+        self.assertEqual(self._ledger()["escalate:deploy"]["act"]["l"], 1.0)
+        events = [json.loads(l) for l in (self.primary / "anneal" / "events.jsonl").read_text().splitlines()]
+        self.assertIn("escalate_held", {e["kind"] for e in events})
+
+    # 3. Owner feedback is the external anchor for outward replies
+    def test_owner_verdict_detects_corrections_and_moves_on(self):
+        for text in ("That's wrong", "no, it's $149", "it's $149, not $99", "You said Tuesday", "stop pinging me", "Incorrect total"):
+            self.assertEqual(self.law.owner_verdict([{"role": "user", "content": f"[telegram 1] {text}"}]), "corrected", text)
+        for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?"):
+            self.assertEqual(self.law.owner_verdict([{"role": "assistant", "content": text}, {"role": "user", "content": f"<system-message>[telegram 2] {text}</system-message>"}]), "confirmed", text)
+        self.assertIsNone(self.law.owner_verdict([{"role": "assistant", "content": "It is $99."}, {"role": "user", "content": "[trigger heartbeat] ping"}]))
+
+    def test_owner_correction_settles_the_rest_arm_and_acceptance_the_act_arm(self):
+        with self.law.ledger(self.primary) as L:
+            self.law.element(L, "wake:outward_reply", prior=(0.0, 0.0))["act"]["l"] = 10.0  # rest is favoured
+        self._say(("user", "[telegram 1] What is our price?"), ("assistant", "It is $99/month."))
+        self.assertEqual(self._digest(1000.0), "")
+        self.assertEqual(self._ledger()["wake:outward_reply"]["open"]["arm"], "rest")
+        self._say(("assistant", "Let me know if you need more."))
+        self._digest(1060.0)  # silence from the owner settles nothing
+        self.assertEqual(self._ledger()["wake:outward_reply"]["open"]["arm"], "rest")
+        self._say(("user", "[telegram 2] That's wrong, it's $149"))
+        self._digest(1120.0)
+        rest = self._ledger()["wake:outward_reply"]["rest"]
+        self.assertEqual((rest["w"], rest["l"]), (0.0, 1.0))  # staying silent let a wrong claim reach the owner
+
+        with self.law.ledger(self.primary) as L:
+            del L["wake:outward_reply"]
+        self._say(("assistant", "Corrected: it is $149/month."))
+        self.assertIn("outward_reply", self._digest(1180.0))
+        _append_event(self.primary, {"ts": 1190.0, "kind": "nudge", "materiality": "external_output"})
+        self._say(("assistant", "Confirmed the $149 figure against the price sheet."))
+        self._digest(1240.0)  # a new claim before the owner spoke: the old occasion carries no evidence
+        el = self._ledger()["wake:outward_reply"]
+        self.assertEqual((el["act"]["w"], el["act"]["l"]), (8.0, 0.0))
+        _append_event(self.primary, {"ts": 1250.0, "kind": "nudge", "materiality": "external_output"})
+        self._say(("user", "[telegram 3] great, now book the meeting"))
+        self._digest(1300.0)
+        el = self._ledger()["wake:outward_reply"]
+        self.assertEqual((el["act"]["w"], el["act"]["l"]), (9.0, 0.0))
+        self.assertNotIn("open", el)
+
 
 if __name__ == "__main__":
     unittest.main()
