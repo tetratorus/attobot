@@ -572,6 +572,9 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertEqual(ledger["edit:e9"]["status"], "accepted")
         self.assertEqual((ledger["unit:u2"]["granularity"], ledger["unit:u2"]["text"]), ("fine", "Drain blue, then green, then reset staging."))
         self.assertGreater(anneal.inertia(ledger["unit:u2"]), 1.0)  # the counted lookup and the new one both re-expand it
+        old = {"wake:x": {"act": {"w": 1.0, "l": 0.0, "sr": 0.0}, "rest": {"w": 0.0, "l": 0.0, "sr": 0.0}, "open": {"arm": "act"}}}
+        anneal.save_ledger(adir / "old.json", old)  # a ledger and a digest copied before the one-element engine
+        self.assertEqual(anneal.ledger_settle(anneal.load_ledger(adir / "old.json"), "wake:x", 1.0)["arm"], "act")
         self.assertIn("- Cite sources.", (self.primary / "MEMORY.md").read_text())
 
     def test_switching_cost_is_hysteresis_and_free_elements_draw(self):
@@ -627,9 +630,12 @@ class OneElementEngineTests(unittest.TestCase):
         self.assertGreater(held, 1)
         self.assertTrue(self._escalate("billing").startswith("created"))  # another kind keeps its own record
         self.assertTrue(self._escalate("deploy").startswith("created"))
+        self.assertTrue(self._escalate("deploy").startswith("pending:"))  # an undelivered alert is never overwritten
+        (self.primary / "triggers" / "escalate-deploy.json").unlink()  # delivered
         self._say(("user", "[telegram 5] got it, topping up now"))
         self.assertTrue(self._escalate("deploy").startswith("created"))
         self.assertEqual((self._ledger()["escalate:deploy"]["act"]["w"], self._ledger()["escalate:deploy"]["act"]["l"]), (9.0, 0.0))
+        (self.primary / "triggers" / "escalate-deploy.json").unlink()
         self._say(("user", "[telegram 6] stop pinging me about deploys"))
         self._escalate("deploy")
         self.assertEqual(self._ledger()["escalate:deploy"]["act"]["l"], 1.0)

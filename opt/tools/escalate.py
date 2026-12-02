@@ -44,12 +44,18 @@ def run(args):
     if not name.startswith("escalate-"):
         name = "escalate-" + name
     primary = pathlib.Path(agent.CFG.get("primary_dir", pathlib.Path(agent.AGENT_DIR).resolve().parent / "agent"))
+    if (primary / "triggers" / f"{name}.json").exists():
+        return f"pending: '{name}' has not been delivered yet; wait for it or use another name"
     law = agent._load_module("_attobot_anneal_law", pathlib.Path(agent.__file__).resolve().parent / "opt" / "anneal.py")
     key = "escalate:" + (re.sub(r"[-_\d]+$", "", name[len("escalate-"):].lower()) or "alert")
     with law.ledger(primary) as ledger:
-        rows, op = _messages(primary), (ledger.get(key) or {}).get("open")
-        if op:
-            law.settle(ledger, key, 1.0 if law.owner_verdict(rows[int(op.get("lines", 0)):]) == "confirmed" else 0.0)
+        rows = _messages(primary)
+        if op := (ledger.get(key) or {}).get("open"):
+            verdict = law.owner_verdict(rows[int(op.get("lines", 0)):])
+            if op["arm"] == "act" or verdict:
+                law.settle(ledger, key, 1.0 if verdict == "confirmed" else 0.0)
+            else:
+                ledger[key].pop("open")  # nobody was asked to answer a held alert: silence carries no evidence
         arm = law.choose(ledger, key, ctx={"ts": time.time(), "lines": len(rows)})
     if arm == "rest":
         agent._log_anneal_event("escalate_held", {"name": name, "evidence": evidence[:500]}, agent_dir=primary)
