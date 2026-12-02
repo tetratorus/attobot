@@ -901,5 +901,90 @@ class SingleWriterFenceAnnealTests(unittest.TestCase):
             self.assertEqual((primary / "MEMORY.md").read_text(), mem)
 
 
+class RegimeShiftFalsificationTests(unittest.TestCase):
+    """Falsification #2-#4: the {state, I, x} law against frozen priors when the world shifts under one element."""
+
+    def setUp(self):
+        self.law = _load_mod("anneal_regime_law", "opt/anneal.py")
+
+    def _world(self, key, phases, arm="live", **kw):
+        """Run each (n, value-of-act) phase; frozen arms keep their state. Returns per-phase (acts, losses)."""
+        ledger, out = {}, []
+        for n, act_value in phases:
+            acts = losses = 0
+            for _ in range(n):
+                ran = arm[7:] if arm.startswith("frozen-") else self.law.choose(ledger, key, **kw)
+                if not arm.startswith("frozen-"):
+                    self.law.settle(ledger, key, act_value if ran == "act" else 1.0 - act_value)
+                acts += ran == "act"
+                losses += (act_value if ran == "rest" else 1.0 - act_value) > 0.5
+            out.append((acts, losses))
+        return out, ledger
+
+    def test_wake_live_annealing_beats_both_frozen_arms_across_the_shift(self):
+        rs = _load_mod("evals_regime", "evals/regime_shift.py")
+        live, awake, asleep = (rs.run(arm) for arm in rs.ARMS)
+        self.assertEqual((awake["A_wakes"], asleep["B_missed"]), (40, 40))  # frozen priors: every benign poll wakes; pinned rest misses every loop
+        self.assertLessEqual(live["A_wakes"], awake["A_wakes"] // 3)  # 8 no-op wakes turn the authored wake off...
+        self.assertEqual([s for _, s in live["flips"]], ["act", "rest", "act"])  # ...it stays off while the polls finish, then reheats once
+        self.assertLessEqual(live["B_missed"], 11)  # stuck loops reheat 1 + log2(1 + I) bits at 0.585 bits each
+        self.assertEqual(live["B_caught"] + live["B_missed"], 40)
+        self.assertEqual(live["final"]["wake:tool_loop"][0], "act")
+        self.assertLess(live["A_turns"] + live["B_turns"], awake["A_turns"] + awake["B_turns"])
+
+    def test_wake_rest_is_scored_by_the_primary_not_by_its_own_detector(self):
+        sd = _load_mod("sd_regime", "opt/subconscious/surprisal_digest.py")
+        law, ledger = sd._load_law(), {}
+        for finished, want in ((True, 1.0), (False, 0.0)):  # fired again on work the primary finished / still stuck mid-turn
+            ledger["wake:tool_loop"] = {"state": "rest", "I": 8.0, "x": 0.0, "open": {"arm": "rest", "ts": 1.0}}
+            res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], {"tool_loop"}, False, finished, True, [], 0, 1)
+            self.assertEqual(res["v"], want)
+        ev = [{"ts": 2.0, "kind": "nudge", "name": "subconscious-loop", "materiality": "loop_break"}]
+        ledger["wake:tool_loop"] = {"state": "act", "I": 8.0, "x": 0.0, "open": {"arm": "act", "ts": 1.0, "watcher_turns": 0, "primary_turns": 1, "stuck": True}}
+        res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], {"tool_loop"}, False, True, True, ev, 3, 1)
+        self.assertGreater(res["v"], 0.5)  # a broken loop beats a reverse that stays stuck even when the watcher out-spent the primary
+        self.assertGreater(ledger["wake:tool_loop"]["I"], 8.0)  # banked as a survived challenge
+
+    def test_escalate_held_while_ignored_and_reopened_when_the_owner_returns(self):
+        t = OneElementEngineTests("test_every_adaptive_part_is_an_element_in_one_ledger")
+        t.setUp()
+        try:
+            sent_a = sum(t._escalate(f"runway{i}").startswith("created") for i in range(40))  # Phase A: nobody answers
+            sent_b = 0
+            for i in range(200):  # Phase B: the owner answers every alert that reaches them
+                if t._escalate(f"runway{100 + i}").startswith("created"):
+                    sent_b += 1
+                    next((t.primary / "triggers").glob("escalate-runway*.json")).unlink()
+                    t._say(("user", f"[telegram {i}] on it"))
+                else:
+                    t._say(("user", f"[telegram {i}] morning"))
+            self.assertLessEqual(sent_a, 10)  # frozen priors would send all 40 unanswered alerts
+            self.assertGreater(sent_b, 100)  # frozen rest would send none
+            self.assertEqual(t._ledger()["escalate:runway"]["state"], "act")
+        finally:
+            t.tearDown()
+
+    def test_unit_coarsens_on_dead_weight_and_reexpands_when_it_matters_again(self):
+        live, ledger = self._world("unit:g", [(100, 0.0), (100, 1.0)])
+        (a_acts, a_loss), (b_acts, b_loss) = live
+        frozen_fine, _ = self._world("unit:g", [(100, 0.0), (100, 1.0)], arm="frozen-act")
+        frozen_coarse, _ = self._world("unit:g", [(100, 0.0), (100, 1.0)], arm="frozen-rest")
+        self.assertEqual((frozen_fine[0][1], frozen_coarse[1][1]), (100, 100))
+        self.assertLessEqual(a_loss, 8)  # the fine form pays for itself only until 8 losses outweigh its 8 bits of authority
+        self.assertLessEqual(b_loss, 15)  # 92 calm survivals cost log2 bits of lag, not linear
+        self.assertEqual(ledger["unit:g"]["state"], "act")
+
+    def test_edit_trial_rejected_on_null_evidence_and_accepted_after_the_shift(self):
+        ledger, law = {}, self.law
+        law.element(ledger, "edit:e", I=0.0, state="rest", bits=3)
+        turns = [law.settle(ledger, "edit:e", 0.0, arm="act", trial=True)["turn"] for _ in range(6)]  # Phase A: the candidate loses
+        self.assertEqual(turns[:4], [None, None, None, "survive"])  # Wald: rejected at -3 bits, the incumbent banks them
+        self.assertEqual(ledger["edit:e"]["state"], "rest")
+        b = [law.settle(ledger, "edit:e", 1.0, arm="act", trial=True)["turn"] for _ in range(30)]  # Phase B: it now wins every pair
+        self.assertIn("switch", b)
+        self.assertLessEqual(b.index("switch"), 15)
+        self.assertEqual(ledger["edit:e"]["state"], "act")
+
+
 if __name__ == "__main__":
     unittest.main()
