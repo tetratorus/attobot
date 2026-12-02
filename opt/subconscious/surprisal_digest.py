@@ -6,6 +6,7 @@ Prints nothing and exits 0 when quiet; outputs a compact structured digest when
 surprisal exceeds the adaptive threshold.
 """
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -27,19 +28,38 @@ def _unwrap(content):
     return m.group(1) if m else content
 
 
-def _read_delta_lines(path, offset):
+def _line_hash(line):
+    return hashlib.sha256(line.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def _read_delta_lines(path, offset, prefix_hash="", tail_hashes=None):
+    """Read newly appended lines, recovering cleanly if the file was rewritten before offset."""
     if not path.exists():
-        return [], 0, 1
-    size = path.stat().st_size
-    if size < offset:
-        offset = 0
-    with path.open("rb") as f:
-        prefix = f.read(offset)
+        return [], 0, 1, "", []
+    raw = path.read_bytes()
+    size = len(raw)
+    rewritten = size < offset or (offset > 0 and prefix_hash and hashlib.sha256(raw[:offset]).hexdigest() != prefix_hash)
+
+    if not rewritten:
+        prefix = raw[:offset]
         start_line = prefix.count(b"\n") + 1
-        chunk = f.read()
-    new_offset = offset + len(chunk)
-    lines = chunk.decode("utf-8", errors="replace").splitlines()
-    return lines, new_offset, start_line
+        chunk = raw[offset:]
+        delta_lines = chunk.decode("utf-8", errors="replace").splitlines()
+    else:
+        all_lines = raw.decode("utf-8", errors="replace").splitlines()
+        anchor_set = set(tail_hashes or ())
+        anchor_idx = -1
+        for idx in range(len(all_lines) - 1, -1, -1):
+            if _line_hash(all_lines[idx]) in anchor_set:
+                anchor_idx = idx
+                break
+        start_line = anchor_idx + 2
+        delta_lines = all_lines[anchor_idx + 1:]
+
+    new_prefix_hash = hashlib.sha256(raw).hexdigest()
+    all_decoded = raw.decode("utf-8", errors="replace").splitlines()
+    new_tail_hashes = [_line_hash(l) for l in all_decoded[-8:]]
+    return delta_lines, size, start_line, new_prefix_hash, new_tail_hashes
 
 
 def _load_events(primary, limit=50):
@@ -78,7 +98,6 @@ def _filter_messages(raw_lines, start_line):
 
         if role == "user":
             if unwrapped.startswith("[trigger subconscious-") or unwrapped.startswith("[start]") or STASH_MARKER_RE.match(unwrapped):
-                # Also drop an immediately following plain assistant ack to a self-echo trigger if idle
                 if (
                     unwrapped.startswith("[trigger subconscious-")
                     and i + 1 < len(parsed)
@@ -102,7 +121,8 @@ def _filter_messages(raw_lines, start_line):
     return kept
 
 
-def _adaptive_threshold(events, current_msg_lines, base_threshold):
+def _adaptive_threshold(events, current_msg_lines, base_threshold, now=None):
+    now = time.time() if now is None else float(now)
     recent = events[-30:]
     retractions = sum(1 for e in recent if e.get("kind") == "retraction")
     nudges = [e for e in recent if e.get("kind") == "nudge"]
@@ -111,20 +131,29 @@ def _adaptive_threshold(events, current_msg_lines, base_threshold):
         deltas = []
         for idx, n in enumerate(nudges):
             start_l = int(n.get("primary_lines") or 0)
-            end_l = int(nudges[idx + 1].get("primary_lines") or current_msg_lines) if idx + 1 < len(nudges) else current_msg_lines
-            if end_l >= start_l and start_l > 0:
-                deltas.append(end_l - start_l)
+            if start_l <= 0:
+                continue
+            if idx + 1 < len(nudges):
+                end_l = int(nudges[idx + 1].get("primary_lines") or start_l)
+            else:
+                # Only attribute live turns to a recent nudge; ignore stale nudges so unrelated history can't inflate forever
+                if now - float(n.get("ts") or 0.0) > 1800:
+                    continue
+                end_l = current_msg_lines
+            if end_l >= start_l:
+                deltas.append(min(end_l - start_l, 12))
         if deltas:
             avg_turns = sum(deltas) / len(deltas)
-    turn_penalty = max(0.0, (avg_turns - 4.0) * 0.15)
-    return round(base_threshold + 0.5 * retractions + turn_penalty, 3), {
+    turn_penalty = min(1.0, max(0.0, (avg_turns - 4.0) * 0.15))
+    retraction_penalty = min(1.5, 0.5 * retractions)
+    return round(base_threshold + retraction_penalty + turn_penalty, 3), {
         "nudges": len(nudges),
         "retractions": retractions,
         "avg_turns_per_nudge": round(avg_turns, 1),
     }
 
 
-def _compute_signals(kept_msgs, life_lines, primary, events, now):
+def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=None, prev_tool_run=0):
     signals = []
     score = 0.0
     high_priority = False
@@ -138,8 +167,8 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now):
 
     tool_errors = 0
     clip_count = 0
-    consecutive_call = None
-    consecutive_run = 0
+    consecutive_call = tuple(prev_tool_sig) if prev_tool_sig else None
+    consecutive_run = int(prev_tool_run or 0)
     max_run = 0
     loop_call = ""
     outward_attachments = 0
@@ -248,7 +277,7 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now):
             if not has_tg_reply and float(esc_events[-1].get("ts") or 0) > now - 7200:
                 add("stale_escalation", 1.2, f"unacknowledged escalation '{esc_events[-1].get('name', '?')}'")
 
-    return round(score, 3), signals, high_priority
+    return round(score, 3), signals, high_priority, list(consecutive_call) if consecutive_call else None, consecutive_run
 
 
 def _summarize_msg(ln, m):
@@ -267,6 +296,7 @@ def compute_digest(
     base_threshold=1.0,
     base_cooldown_s=450,
     max_cooldown_s=3600,
+    noop_grace_s=180,
     max_digest_chars=4000,
     now=None,
 ):
@@ -282,27 +312,50 @@ def compute_digest(
 
     msg_path = primary / "messages.jsonl"
     life_path = primary / "LIFE.md"
-    raw_msg_lines, new_msg_off, start_line = _read_delta_lines(msg_path, int(state.get("msg_offset", 0)))
-    raw_life_lines, new_life_off, _ = _read_delta_lines(life_path, int(state.get("life_offset", 0)))
+    raw_msg_lines, new_msg_off, start_line, new_msg_hash, new_msg_tails = _read_delta_lines(
+        msg_path,
+        int(state.get("msg_offset", 0)),
+        state.get("msg_prefix_hash", ""),
+        state.get("msg_tail_hashes"),
+    )
+    raw_life_lines, new_life_off, _, new_life_hash, new_life_tails = _read_delta_lines(
+        life_path,
+        int(state.get("life_offset", 0)),
+        state.get("life_prefix_hash", ""),
+        state.get("life_tail_hashes"),
+    )
     events = _load_events(primary)
 
-    # Update consecutive no-op wake counter once per previous wake
+    # Judge previous wake: clear noop_wakes immediately on any action; only increment after grace period
     last_wake_ts = float(state.get("last_wake_ts", 0.0))
     last_eval_wake_ts = float(state.get("last_eval_wake_ts", 0.0))
     noop_wakes = int(state.get("noop_wakes", 0))
-    if last_wake_ts > 0 and last_wake_ts != last_eval_wake_ts:
+    if last_wake_ts > 0:
         acted = any(
             e.get("kind") in ("nudge", "prune", "escalate", "proposal") and float(e.get("ts") or 0) >= last_wake_ts
             for e in events
         )
-        noop_wakes = 0 if acted else noop_wakes + 1
-        state["noop_wakes"] = noop_wakes
-        state["last_eval_wake_ts"] = last_wake_ts
+        if acted:
+            noop_wakes = 0
+            state["noop_wakes"] = 0
+            state["last_eval_wake_ts"] = last_wake_ts
+        elif last_wake_ts != last_eval_wake_ts and (now - last_wake_ts) >= noop_grace_s:
+            noop_wakes += 1
+            state["noop_wakes"] = noop_wakes
+            state["last_eval_wake_ts"] = last_wake_ts
 
     kept_msgs = _filter_messages(raw_msg_lines, start_line)
     current_msg_lines = start_line + len(raw_msg_lines) - 1
-    threshold, nudge_stats = _adaptive_threshold(events, current_msg_lines, base_threshold)
-    score, signals, high_priority = _compute_signals(kept_msgs, raw_life_lines, primary, events, now)
+    threshold, nudge_stats = _adaptive_threshold(events, current_msg_lines, base_threshold, now=now)
+    score, signals, high_priority, last_tool_sig, last_tool_run = _compute_signals(
+        kept_msgs,
+        raw_life_lines,
+        primary,
+        events,
+        now,
+        prev_tool_sig=state.get("last_tool_sig"),
+        prev_tool_run=state.get("last_tool_run", 0),
+    )
 
     def save_state(new_state):
         state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -310,8 +363,21 @@ def compute_digest(
         tmp.write_text(json.dumps(new_state))
         tmp.replace(state_file)
 
-    if score < threshold:
-        state.update({"msg_offset": new_msg_off, "life_offset": new_life_off})
+    cursor_update = {
+        "msg_offset": new_msg_off,
+        "msg_prefix_hash": new_msg_hash,
+        "msg_tail_hashes": new_msg_tails,
+        "life_offset": new_life_off,
+        "life_prefix_hash": new_life_hash,
+        "life_tail_hashes": new_life_tails,
+        "last_tool_sig": last_tool_sig,
+        "last_tool_run": last_tool_run,
+    }
+
+    # High-priority signals cannot be silenced by accumulated nudge-cost penalties
+    gate = base_threshold if high_priority else threshold
+    if score < gate:
+        state.update(cursor_update)
         save_state(state)
         return ""
 
@@ -320,8 +386,8 @@ def compute_digest(
         save_state(state)
         return ""
 
-    # Emit compact structured digest
-    state.update({"msg_offset": new_msg_off, "life_offset": new_life_off, "last_wake_ts": now})
+    state.update(cursor_update)
+    state["last_wake_ts"] = now
     save_state(state)
 
     sig_names = ", ".join(s[0] for s in signals)

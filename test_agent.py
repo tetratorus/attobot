@@ -449,9 +449,9 @@ time.sleep(60)
         self.assertIn("tool_loop", out2)
         self.assertIn("repeated_tool_errors", out2)
 
-        # 3. No action taken after wake -> noop_wakes increments -> low-surprisal wake suppressed during cooldown
+        # 3. No action taken after grace period -> noop_wakes increments -> low-surprisal wake suppressed during cooldown
         (primary / "MEMORY.md").write_text("a" * 9000)  # memory_near_limit = +1.0 (not urgent, < 2x threshold)
-        out3 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1200.0)
+        out3 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1300.0)
         self.assertEqual(out3, "")
         saved = json.loads(state.read_text())
         self.assertEqual(saved["noop_wakes"], 1)
@@ -459,18 +459,58 @@ time.sleep(60)
         # 4. High-stakes event bypasses cooldown immediately
         with (primary / "messages.jsonl").open("a") as f:
             f.write(json.dumps({"role": "assistant", "content": "", "tool_calls": [{"id": "4", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo rm -rf /tmp/x\"}"}}]}) + "\n")
-        out4 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1210.0)
+        out4 = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1310.0)
         self.assertIn("high_stakes_action", out4)
 
-        # 5. Retractions in anneal/events.jsonl raise effective threshold
+        # 5. Retractions raise effective threshold (capped), and stale nudges do not silence urgent signals
         (primary / "anneal").mkdir(exist_ok=True)
         (primary / "anneal/events.jsonl").write_text(
-            json.dumps({"ts": 1220.0, "kind": "retraction"}) + "\n" +
-            json.dumps({"ts": 1225.0, "kind": "retraction"}) + "\n"
+            json.dumps({"ts": 100.0, "kind": "nudge", "primary_lines": 5}) + "\n" +
+            json.dumps({"ts": 1320.0, "kind": "retraction"}) + "\n" +
+            json.dumps({"ts": 1325.0, "kind": "retraction"}) + "\n"
         )
-        thresh, stats = sd._adaptive_threshold(sd._load_events(primary), 20, 1.0)
-        self.assertGreaterEqual(thresh, 2.0)
+        thresh, stats = sd._adaptive_threshold(sd._load_events(primary), 500, 1.0, now=5000.0)
+        self.assertEqual(thresh, 2.0)  # +1.0 from 2 retractions, 0 from stale nudge
         self.assertEqual(stats["retractions"], 2)
+
+    def test_surprisal_digest_handles_rewrites_slow_loops_and_late_actions(self):
+        sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_edge")
+        primary = self.root / "agent_edge"
+        primary.mkdir()
+        state = self.root / "sub_edge/.surprisal_state.json"
+
+        # 1. Transcript rewrite after _flush_trigger_over_idle collapses an idle pair
+        m1 = {"role": "user", "content": "anchor line"}
+        idle_t = {"role": "user", "content": "<system-message>[trigger heartbeat] " + ("x" * 200) + "</system-message>"}
+        idle_r = {"role": "assistant", "content": "idle reply " + ("y" * 200)}
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in (m1, idle_t, idle_r)))
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
+
+        # Rewrite replaces idle pair with shorter high-stakes tool call, then grows past old offset
+        hs = {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "function": {"name": "BASH", "arguments": "{\"cmd\":\"sudo id\"}"}}]}
+        pad = {"role": "tool", "tool_call_id": "1", "content": "uid=0 " + ("z" * 500)}
+        (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in (m1, hs, pad)))
+        out = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1060.0)
+        self.assertIn("high_stakes_action", out)
+
+        # 2. Late action arriving after a scan clears noop_wakes instead of staying stuck
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1100.0), "")
+        self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)  # within grace period
+        (primary / "anneal").mkdir(exist_ok=True)
+        (primary / "anneal/events.jsonl").write_text(json.dumps({"ts": 1110.0, "kind": "nudge", "primary_lines": 3}) + "\n")
+        self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0), "")
+        self.assertEqual(json.loads(state.read_text()).get("noop_wakes", 0), 0)
+
+        # 3. Slow tool loop spanning 3 separate scans is detected via persisted last_tool_sig/run
+        poll = {"role": "assistant", "content": "", "tool_calls": [{"id": "p", "function": {"name": "BASH", "arguments": "{\"cmd\":\"git status\"}"}}]}
+        for step, ts in enumerate((1500.0, 1560.0, 1620.0), 1):
+            with (primary / "messages.jsonl").open("a") as f:
+                f.write(json.dumps(poll) + "\n")
+            res = sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=ts)
+            if step < 3:
+                self.assertEqual(res, "")
+            else:
+                self.assertIn("tool_loop", res)
 
 
 if __name__ == "__main__":
