@@ -381,8 +381,9 @@ def _compute_signals(
         if mem_limit > 0 and mem_size >= 0.85 * mem_limit:
             add("memory_near_limit", 1.0, f"MEMORY.md {mem_size}/{mem_limit} bytes")
 
+    active_tool_loop = consecutive_run >= 3
     rot_byte_bar = min(40000, int(0.4 * context_limit)) if context_limit > 0 else 40000
-    if not has_tool_loop and (msg_lines >= 40 or (rot_byte_bar > 0 and msg_bytes >= rot_byte_bar)):
+    if not active_tool_loop and (msg_lines >= 40 or (rot_byte_bar > 0 and msg_bytes >= rot_byte_bar)):
         add(
             "context_rot",
             1.0,
