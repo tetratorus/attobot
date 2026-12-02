@@ -34,7 +34,7 @@ STDERR_REDIR_RE = re.compile(r"(?:^|[\s;|&(])2>>?\s*(?:/dev/null|&1)(?=$|[\s;|&)
 CHECKABLE_CLAIM_RE = re.compile(r"[\d$€£%]|https?://|/|\\")
 READ_ONLY_TOOLS = frozenset({"READ_FILE", "SEARCH", "WEB_FETCH", "STASH", "STASH_MESSAGES", "OCR_IMAGE"})
 INTERNAL_PATH_RE = re.compile(
-    r"(?:^|/)(?:triggers|bg|stashes|anneal|memory)/|(?:^|/)(?:LIFE\.md|MEMORY\.md|messages\.jsonl|\.surprisal_state\.json)$"
+    r"(?:^|/)(?:triggers|bg|stashes|anneal)/|(?:^|/)agent/(?:memory/|MEMORY\.md$)|(?:^|/)(?:LIFE\.md|messages\.jsonl|\.surprisal_state\.json)$"
 )
 
 
