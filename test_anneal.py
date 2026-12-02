@@ -457,6 +457,15 @@ class UnifiedLedgerTests(unittest.TestCase):
             res = sd._settle(law, ledger, "wake:tool_loop", ledger["wake:tool_loop"]["open"], set(), False, True, True, ev, 0, 1, flying=flying)
             self.assertEqual(res and res["v"], want, flying)
 
+    def test_owner_verdict_settles_even_while_the_act_is_queued(self):
+        sd = _load_mod("sd_verdict_flight", "opt/subconscious/surprisal_digest.py")
+        law, ledger = sd._load_law(), {}
+        law.choose(ledger, "wake:outward_reply", bounded=False, ctx={"ts": 1.0})
+        ev = [{"ts": 2.0, "kind": "escalate", "name": "escalate-x"}]
+        res = sd._settle(law, ledger, "wake:outward_reply", ledger["wake:outward_reply"]["open"], set(), False, True, True, ev, 0, 1,
+                         verdict="confirmed", flying={"escalate-x"})
+        self.assertEqual(res["v"], 1.0)
+
     def setUp(self):
         self.law = _load_mod("anneal_ledger_law", "opt/anneal.py")
 

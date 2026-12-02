@@ -469,8 +469,9 @@ def _settle(law, ledger, key, op, present, errors_now, active, grew, events, tur
         acts = [e for e in events if e.get("kind") in ACTION_KINDS and _answers(e, sig) and float(e.get("ts") or 0) >= float(op.get("ts", 0))]
         if not acts:
             return law.settle(ledger, key, 0.0)
-        if {e.get("name") or ("subconscious-stash" if e.get("kind") == "prune" else "") for e in acts} <= set(flying) or ((verdict is None) if anchored else not grew):
-            return pending()  # an act still on its way to the primary, or a primary that has not moved, is no evidence
+        flown = {e.get("name") or ("subconscious-stash" if e.get("kind") == "prune" else "") for e in acts} <= set(flying)
+        if (verdict is None) if anchored else (flown or not grew):
+            return pending()  # the owner's verdict is the outcome; else an act still on its way, or a primary that has not moved, is no evidence
         spent = max(0, turns_now - int(op.get("watcher_turns", 0)))
         governed = int(op.get("primary_turns", 0)) + primary_turns_now
         cost = spent / float(spent + governed) if spent + governed else 0.0
