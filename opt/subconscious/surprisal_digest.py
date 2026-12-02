@@ -185,6 +185,7 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
     substantive_replies = 0
     short_replies = 0
     file_deliverables = []
+    pending_deliverables = {}
     peer_mails = 0
     high_stakes = []
 
@@ -206,10 +207,16 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
                     peer_mails += 1
         elif role == "tool":
             had_tool_since_user = True
-            if content.startswith(("error:", "(cmd error", "(cmd exit")):
+            is_err = content.startswith(("error:", "(cmd error", "(cmd exit"))
+            if is_err:
                 tool_errors += 1
             if "chars truncated, [stash " in content:
                 clip_count += 1
+            tc_id = m.get("tool_call_id")
+            if tc_id and tc_id in pending_deliverables:
+                label = pending_deliverables.pop(tc_id)
+                if not is_err:
+                    file_deliverables.append(label)
         elif role == "assistant":
             tcs = m.get("tool_calls") or []
             if tcs:
@@ -234,10 +241,17 @@ def _compute_signals(kept_msgs, life_lines, primary, events, now, prev_tool_sig=
                             fpath = str(json.loads(targs).get("path") or "")
                         except Exception:
                             fpath = ""
+                        label = None
                         if fpath and not INTERNAL_PATH_RE.search(fpath):
-                            file_deliverables.append(f"{tname}({fpath})")
+                            label = f"{tname}({fpath})"
                         elif not fpath:
-                            file_deliverables.append(f"{tname}({targs[:60]})")
+                            label = f"{tname}({targs[:60]})"
+                        if label:
+                            tc_id = tc.get("id")
+                            if tc_id:
+                                pending_deliverables[tc_id] = label
+                            else:
+                                file_deliverables.append(label)
                     if HIGH_STAKES_RE.search(targs):
                         high_stakes.append(f"{tname}({targs[:60]})")
             else:

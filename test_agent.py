@@ -612,6 +612,8 @@ time.sleep(60)
             {"role": "assistant", "content": "You're welcome!"},
             {"role": "assistant", "content": "", "tool_calls": [{"id": "w0", "function": {"name": "WRITE_FILE", "arguments": "{\"path\":\"agent/triggers/heartbeat.json\",\"content\":\"{}\"}"}}]},
             {"role": "tool", "tool_call_id": "w0", "content": "ok"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "e0", "function": {"name": "EDIT_FILE", "arguments": "{\"path\":\"brief.md\",\"old\":\"missing\",\"new\":\"x\"}"}}]},
+            {"role": "tool", "tool_call_id": "e0", "content": "error: OLD not found in brief.md"},
         ]
         (primary / "messages.jsonl").write_text("".join(json.dumps(m) + "\n" for m in idle_msgs))
         self.assertEqual(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0), "")
