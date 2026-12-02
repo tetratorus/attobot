@@ -811,9 +811,12 @@ def fatal(message):
 def _init_startup_state():
     path = pathlib.Path(f"{AGENT_DIR}/messages.jsonl")
     if _is_subconscious():
-        msgs = load_messages()
+        with _message_file(str(path)) as f:
+            content = f.read()
+        lines = content.splitlines()
+        msgs = [_msg(l) for l in lines if l]
         if not msgs or (msgs[-1].get("role") == "assistant" and not msgs[-1].get("tool_calls")):
-            return hashlib.sha256(path.read_bytes()).hexdigest()
+            return hashlib.sha256(content.encode("utf-8")).hexdigest()
         return ""
     append_msg(
         {"role": "user", "content": f"<system-message>[start] multimodal_support={CFG['multimodal_support']} provider={CFG['provider'] or 'openai_compat'}</system-message>"},
