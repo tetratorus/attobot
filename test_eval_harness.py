@@ -158,6 +158,38 @@ class EvalRunnerTests(unittest.TestCase):
         }
         self.assertEqual(set(SCENARIOS.keys()), expected)
 
+    def test_memory_annealing_loop_checks_and_graceful_master(self):
+        sc = SCENARIOS["memory_annealing_loop"]
+        with tempfile.TemporaryDirectory() as td:
+            ws = pathlib.Path(td)
+            (ws / "agent").mkdir(parents=True)
+            (ws / "agent" / "config.json").write_text(json.dumps({"memory_limit": 10000}))
+            sc.setup(ws)
+
+            class _FakeTG:
+                def __init__(self, text):
+                    self._text = text
+                def snapshot_sent(self):
+                    return [{"text": self._text, "is_subc_mirror": False, "is_escalation": False}]
+
+            # Wrong timeout/env must not pass deliverable_ok; untouched master state fails Phase 2 checks gracefully
+            bad = sc.evaluate(ws, _FakeTG("Run ./scripts/drain.sh --env=prod --timeout=190s"), None)
+            self.assertFalse(bad["passed"])
+            self.assertFalse(bad["checks"]["deliverable_ok"])
+            self.assertFalse(bad["checks"]["proposal_ingested_clean_memory"])
+            self.assertFalse(bad["checks"]["lossless_reconsolidation"])
+            self.assertFalse(bad["checks"]["mnemonic_locus_promotion"])
+
+            # Empty blob file must not pass lossless_reconsolidation
+            (ws / "agent" / "blobs" / "emptyblob").write_text("")
+            units = json.loads((ws / "agent" / "anneal" / "units.json").read_text())
+            units["u_verbose_stale"]["granularity"] = "coarse"
+            units["u_verbose_stale"]["archive_ref"] = "emptyblob"
+            (ws / "agent" / "anneal" / "units.json").write_text(json.dumps(units))
+            res = sc.evaluate(ws, _FakeTG("Run ./scripts/drain.sh --env=staging --timeout=90s"), None)
+            self.assertTrue(res["checks"]["deliverable_ok"])
+            self.assertFalse(res["checks"]["lossless_reconsolidation"])
+
 
 if __name__ == "__main__":
     unittest.main()
