@@ -950,7 +950,9 @@ class StashDirectiveTests(unittest.TestCase):
             with mock.patch.object(agent, "AGENT_DIR", d), mock.patch.object(agent, "BLOB_DIR", f"{d}/blobs"), mock.patch.object(agent, "life"), \
                     mock.patch.object(agent, "llm", return_value={"content": "s"}), mock.patch.object(agent, "stash_messages", replaced_then_stashed):
                 agent._exec_stash_directive("1 2")
-            self.assertEqual(json.loads(path.read_text().splitlines()[-1]), beat)
+            msgs = [json.loads(ln) for ln in path.read_text().splitlines()]
+            self.assertIn("2 lines stashed", msgs[0]["content"])  # the requested rows were archived
+            self.assertEqual(msgs[1:], rows[2:4] + [beat])  # and the heartbeat that took the directive's place stays
 
 
 class SingleWriterFenceTests(unittest.TestCase):
