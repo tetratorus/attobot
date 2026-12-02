@@ -28,7 +28,7 @@ OWNER_CORRECTION_RE = re.compile(  # wrongness is asserted or negated correctnes
     r"|(?<!nothing )(?<!anything )(?<!not )\b(?:wrong|incorrect|inaccurate|mistaken|typo|redo|undo|revert|retract|not now)\b"
     r"|(?<!no )(?<!not a )(?<!no )(?<!without )(?<!any )\bmistakes?\b|(?<!don't )(?<!dont )(?<!never )\bstop\b"
     r"|\b(?:not|isn't|wasn't|aren't)\s+(?:quite\s+|exactly\s+|really\s+)?(?:right|true|correct|accurate|what i)"
-    r"|(?:n't|\bnot|\bnever|\bfailed to|\bforgot to)(?!(?:\s+\w+)?\s+(?:(?:have|has|had|got)\s+to|need(?:s|ed)?)\b)(?:\s+\w+){0,2}\s+fix(?:ed|es|ing)?\b"
+    r"|(?:n't|\bnot|\bnever|\bfailed to|\bforgot to)(?:\s+(?:quite|yet|even|ever|still|been|finish(?:ed)?|(?!only\b)\w+ly))*\s+fix(?:ed|es|ing)?\b"
     r"|\b(?:you (?:said|wrote)|should (?:have been|say|read)|i (?:said|meant|asked for))\b|\bnot\s+[$€£]?\d"
     r"|\bshould\s+(?:be|say)\s+[$€£]?\d",
     re.IGNORECASE)

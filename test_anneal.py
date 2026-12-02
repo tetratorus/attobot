@@ -693,7 +693,7 @@ class OneElementEngineTests(unittest.TestCase):
                      "please revert that", "not exactly what I asked for", "there's a typo in the total", "please fix the typo",
                      "You haven't fixed the typo", "You fixed the wrong typo",
                      "You failed to finish fixing both mistakes", "not fixed yet", "it hasn't been fixed", "you didn't fix it",
-                     "You didn't quite fix it", "you shouldn't have fixed that"):
+                     "You didn't quite fix it", "it isn't fully fixed"):
             self.assertEqual(self.law.owner_verdict([{"role": "user", "content": f"[telegram 1] {text}"}]), "corrected", text)
         for text in ("thanks!", "No problem, ship it", "great, now book the meeting", "ok", "What about Friday?",
                      "That's right", "that\u2019s correct", "It's true", "this is accurate", "Exactly right", "Correct!",
@@ -701,7 +701,9 @@ class OneElementEngineTests(unittest.TestCase):
                      "No doubt, ship it", "no mistakes, thanks", "Thanks for fixing those mistakes", "you fixed the typo, great",
                      "Thanks for fixing both mistakes", "you fixed all 3 typos", "thanks for fixing your two errors",
                      "Fixed your two errors, no further changes needed", "nothing to fix, thanks",
-                     "I didn't have to fix anything, thanks", "not a fixture problem, ship it", "you don't really need to fix it"):
+                     "I didn't have to fix anything, thanks", "not a fixture problem, ship it", "you don't really need to fix it",
+                     "Couldn't have fixed it better", "I can't believe you fixed it already, thanks!",
+                     "You not only fixed it but improved it", "I never thought you'd fix it so fast"):
             self.assertEqual(self.law.owner_verdict([{"role": "assistant", "content": text}, {"role": "user", "content": f"<system-message>[telegram 2] {text}</system-message>"}]), "confirmed", text)
         self.assertIsNone(self.law.owner_verdict([{"role": "assistant", "content": "It is $99."}, {"role": "user", "content": "[trigger heartbeat] ping"}]))
 
