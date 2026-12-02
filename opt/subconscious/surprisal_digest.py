@@ -46,7 +46,7 @@ def _read_delta_lines(path, offset, prefix_hash="", tail_hashes=None):
         chunk = raw[offset:]
         delta_lines = chunk.decode("utf-8", errors="replace").splitlines() if chunk else []
         if delta_lines:
-            new_tail_hashes = (list(tail_hashes or ()) + [_line_hash(l) for l in delta_lines])[-8:]
+            new_tail_hashes = (list(tail_hashes or ()) + [_line_hash(l) for l in delta_lines[-8:]])[-8:]
         elif tail_hashes:
             new_tail_hashes = list(tail_hashes[-8:])
         else:
