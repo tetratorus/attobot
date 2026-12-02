@@ -44,7 +44,15 @@ def _read_delta_lines(path, offset, prefix_hash="", tail_hashes=None):
         prefix = raw[:offset]
         start_line = prefix.count(b"\n") + 1
         chunk = raw[offset:]
-        delta_lines = chunk.decode("utf-8", errors="replace").splitlines()
+        delta_lines = chunk.decode("utf-8", errors="replace").splitlines() if chunk else []
+        if delta_lines:
+            new_tail_hashes = (list(tail_hashes or ()) + [_line_hash(l) for l in delta_lines])[-8:]
+        elif tail_hashes:
+            new_tail_hashes = list(tail_hashes[-8:])
+        else:
+            tail_bytes = b"\n".join(raw.rstrip(b"\n").rsplit(b"\n", 8)[-8:])
+            new_tail_hashes = [_line_hash(l) for l in tail_bytes.decode("utf-8", errors="replace").splitlines()] if tail_bytes else []
+        new_prefix_hash = prefix_hash if (not chunk and prefix_hash) else hashlib.sha256(raw).hexdigest()
     else:
         all_lines = raw.decode("utf-8", errors="replace").splitlines()
         anchor_set = set(tail_hashes or ())
@@ -55,10 +63,9 @@ def _read_delta_lines(path, offset, prefix_hash="", tail_hashes=None):
                 break
         start_line = anchor_idx + 2
         delta_lines = all_lines[anchor_idx + 1:]
+        new_tail_hashes = [_line_hash(l) for l in all_lines[-8:]]
+        new_prefix_hash = hashlib.sha256(raw).hexdigest()
 
-    new_prefix_hash = hashlib.sha256(raw).hexdigest()
-    all_decoded = raw.decode("utf-8", errors="replace").splitlines()
-    new_tail_hashes = [_line_hash(l) for l in all_decoded[-8:]]
     return delta_lines, size, start_line, new_prefix_hash, new_tail_hashes
 
 
