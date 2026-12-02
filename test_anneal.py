@@ -270,6 +270,15 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual((stats["pushbacks"], u["text"], anneal.inertia(u)), (0, "Never sign off with a name.", 2 * anneal.OWNER_START_INERTIA))
         self.assertEqual(next(e for e in _edits(self.primary) if e.get("kind") == "owner_pushback")["status"], "resolved_override")
 
+    def test_an_owner_rule_from_an_older_ledger_still_pushes_back(self):
+        adir = self.primary / "anneal"
+        adir.mkdir(parents=True, exist_ok=True)
+        (adir / "ledger.json").write_text(json.dumps({"unit:tone": {"state": "act", "I": 8.0, "x": 0.0, "id": "tone", "text": "Always sign off with a short name.",
+                                                                    "scope": "global", "granularity": "fine", "owner_order": True, "created_at": 0.0}}))
+        _append_event(self.primary, {"kind": "owner_order", "target": "tone", "text": "Never sign off with a name.", "ts": 1.0})
+        self.assertEqual(anneal.run_pass(self.primary)["pushbacks"], 1)
+        self.assertEqual(_units(self.primary)["tone"]["text"], "Always sign off with a short name.")
+
     def test_owner_keep_withdraws_the_clash_and_a_confirm_event_banks_through_the_law(self):
         _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "text": "Always attach a PDF.", "ts": 1.0})
         _append_event(self.primary, {"kind": "owner_order", "target": "fmt", "text": "Never attach a PDF.", "ts": 2.0})
@@ -304,21 +313,19 @@ class BehaviouralAnnealingPhase2Tests(unittest.TestCase):
         self.assertEqual((promo["locus"], promo["target"], promo["status"]), ("harness", "footer_check", "pending_review"))
         self.assertIn("Checksum: OK", (self.primary / "blobs" / promo["archive_ref"]).read_text())
 
-    def test_a_condensed_rule_whose_deviation_recurs_reexpands_before_its_locus_moves(self):
+    def test_a_condensed_rule_whose_deviation_recurs_loses_its_locus_in_any_form(self):
         fine = "Always append Checksum: OK to release manifests, then re-run the footer check before tagging."
         blob = anneal._archive_blob(self.primary, fine)
         adir = self.primary / "anneal"
         adir.mkdir(parents=True, exist_ok=True)
         (adir / "units.json").write_text(json.dumps({"footer": {"text": "Append Checksum: OK.", "inertia": 0.0, "granularity": "coarse",
                                                                 "archive_ref": blob, "deviation_key": "footer_check", "created_at": 0.0}}))
-        _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 1.0})
-        stats = anneal.run_pass(self.primary)
-        u = _units(self.primary)["footer"]
-        self.assertEqual((stats["reexpanded"], stats["promotions"], u["granularity"], u["text"]), (1, 0, "fine", fine))
-        _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 2.0})
-        _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 3.0})
-        self.assertEqual(anneal.run_pass(self.primary)["promotions"], 1)  # the fine form failed too: its absence and a guard compete
+        for i in range(3):  # one batch: a re-expansion would be scored on deviations its fine form never rendered for
+            _append_event(self.primary, {"kind": "deviation", "deviation_key": "footer_check", "ts": 1.0 + i})
+        stats = anneal.run_pass(self.primary, memory_limit=40)  # pressure would re-condense a re-expanded rule at once
+        self.assertEqual((stats["reexpanded"], stats["promotions"]), (0, 1))
         self.assertEqual(_units(self.primary)["footer"]["granularity"], "evicted")
+        self.assertIn(fine, (self.primary / "blobs" / blob).read_text())
 
     def test_bidirectional_granularity_memory_pressure_merge_split_and_reconsolidation(self):
         t0 = time.time() - 10
