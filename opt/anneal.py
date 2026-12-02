@@ -437,7 +437,7 @@ def render_memory(agent_dir, L, memory_limit=10000, stats=None):
 def _adopt_legacy(adir, L, stats):
     """Older agents kept guidance in units.json and edits.json: adopt them once, replaying counted lookups as occasions."""
     anneal_dir = adir / "anneal"
-    if any(k.startswith(("unit:", "edit:")) for k in L):
+    if "_events_offset" in L or any(k.startswith(("unit:", "edit:")) for k in L):
         return
     old = _read_json(anneal_dir / "edits.json", {}) or {}
     L["_events_offset"] = int(old.get("events_offset", 0))
