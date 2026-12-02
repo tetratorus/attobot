@@ -503,7 +503,8 @@ time.sleep(60)
             f.write(json.dumps({"role": "assistant", "content": "Reverted the sudo change."}) + "\n")
         sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1400.0)
         el = json.loads((primary / "anneal/ledger.json").read_text())["wake:high_stakes_action"]
-        self.assertLess(el["x"], 0.0)  # the caught mutation is evidence for waking: heat against it falls
+        self.assertEqual(el["x"], 0.0)  # the caught mutation is evidence for waking: banked as inertia, heat stays at 0
+        self.assertGreater(el["I"], 8.0)
 
         # 3. Slow tool loop spanning 3 separate scans is detected via persisted last_tool_sig/run
         poll = {"role": "assistant", "content": "", "tool_calls": [{"id": "p", "function": {"name": "BASH", "arguments": "{\"cmd\":\"git status\"}"}}]}
@@ -524,11 +525,12 @@ time.sleep(60)
         (primary / "MEMORY.md").write_text("m" * 9000)
 
         # Every no-op wake adds 0.585 bits of heat against waking; eight clear the authored 1 + log2(9) bits and
-        # the do-nothing state takes over. Its own failure (the alert persists) reheats waking eight checks later.
+        # the do-nothing state takes over holding only those 4.7 bits. Its own failure (the alert persists) reheats
+        # waking six checks later, at 1 + log2(1 + 4.7) bits.
         wakes = [bool(sd.compute_digest(primary_dir=str(primary), state_path=str(state), now=1000.0 + 60 * i)) for i in range(18)]
-        self.assertEqual(wakes, [True] * 8 + [False] * 8 + [True] * 2)
+        self.assertEqual(wakes, [True] * 8 + [False] * 6 + [True] * 4)
         ledger = json.loads((primary / "anneal/ledger.json").read_text())["wake:memory_near_limit"]
-        self.assertEqual((ledger["state"], ledger["I"]), ("act", 10.0))
+        self.assertEqual((ledger["state"], round(ledger["I"], 2)), ("act", 3.51))
 
     def test_surprisal_digest_resets_tool_streak_between_requests(self):
         sd = self._load_mod("opt/subconscious/surprisal_digest.py", "surprisal_digest_reset")

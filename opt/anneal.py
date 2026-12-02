@@ -2,10 +2,12 @@
 """One annealing law for every adaptive element of attobot (files/memory-annealing/unified-annealing.md).
 
 Every element (wake, escalation, guidance unit, edit, fence) is a current state, `act` or its standing
-reverse `rest` (doing nothing, or the coarser form), with inertia I (challenges survived) and heat x (log2
-evidence that the reverse beats it), kept in agent/anneal/ledger.json. choose runs the current state (a
-fence always acts); settle scores it. Past bits + log2(1 + I) the reverse takes over; below -bits the current
-state has survived a challenge. Either resolution adds one to I. MEMORY.md renders live units' text only.
+reverse `rest` (doing nothing, or the coarser form), with inertia I (bits of evidence it has survived) and
+heat x >= 0 (log2 evidence since it last led that the reverse beats it), kept in agent/anneal/ledger.json.
+choose runs the current state (a fence always acts; a censored rest probes its reverse); settle scores it.
+Past bits + log2(1 + I) the reverse takes over holding only the x bits that carried it in (the dead
+state's I is dropped); heat that would drop below 0 is survived evidence and moves into I. A trial (an edit) ends at its
+first survived challenge, so its heat floors at -bits instead: Wald's SPRT. MEMORY.md renders live units' text only.
 """
 import contextlib, fcntl, hashlib, json, math, pathlib, re, sys, time
 
@@ -76,14 +78,21 @@ def element(ledger, key, I=OWNER_START_INERTIA, state="act", **fields):
 def inertia(el):
     return float(el.get("I", 0.0))
 
-def choose(ledger, key, I=OWNER_START_INERTIA, state="act", bounded=True, ctx=None):
-    """Run the current state. A fence (unbounded downside) always acts: its reverse is never tried live."""
+def choose(ledger, key, I=OWNER_START_INERTIA, state="act", bounded=True, ctx=None, censored=False):
+    """Run the current state. A fence (unbounded downside) always acts: its reverse is never tried live.
+    A censored rest (its reverse is observable only when run) runs the reverse once per 2^bits (1 + I) occasions."""
     el = element(ledger, key, I, state)
-    el["open"] = {"arm": el["state"] if bounded else "act", **(ctx or {})}
-    return el["open"]["arm"]
+    arm = el["state"] if bounded else "act"
+    if censored and arm == "rest":
+        el["n"] = int(el.get("n", 0)) + 1
+        if el["n"] >= 2.0 ** float(el.get("bits", FREE_BITS)) * (1.0 + el["I"]):
+            arm, el["n"] = "act", 0
+    el["open"] = {"arm": arm, **(ctx or {})}
+    return arm
 
-def settle(ledger, key, v, arm=None, bits=None):
-    """Score the arm that ran (default: the open occasion) at value v in [0, 1], its reverse at 1 - v."""
+def settle(ledger, key, v, arm=None, bits=None, trial=False):
+    """Score the arm that ran (default: the open occasion) at value v in [0, 1], its reverse at 1 - v.
+    A trial (an edit) ends at its first survived challenge, so its heat floors at -bits (Wald) instead of 0 (Page)."""
     el = ledger.get(key) or {}
     op = el.pop("open", None) if arm is None else {"arm": arm}
     if not op or "state" not in el:
@@ -93,11 +102,11 @@ def settle(ledger, key, v, arm=None, bits=None):
     bits, j = float(el.get("bits", FREE_BITS) if bits is None else bits), int(el.get("j", 0))
     el["x"] = float(el.get("x", 0.0)) + math.log2(1.0 + z / 2.0)
     turn = ("switch" if el["x"] > bits + math.log2((j + 1) * (j + 2) / 2.0 * (1.0 + el["I"]))
-            else "survive" if el["x"] < -bits else None)
+            else "survive" if el["x"] < (-bits if trial else 0.0) else None)
     if turn == "switch":
-        el["state"] = "rest" if el["state"] == "act" else "act"
-    if turn:
-        el["I"], el["x"] = el["I"] + 1.0, 0.0
+        el.update(state="rest" if el["state"] == "act" else "act", I=el["x"], x=0.0, n=0)
+    elif turn:
+        el["I"], el["x"] = el["I"] - el["x"], 0.0
     return {**op, "v": round(v, 3), "turn": turn}
 
 def save_ledger(path, data):
@@ -234,7 +243,7 @@ def _restart_overlapping(L, landed):
             continue
         ekeys = _keys(e)
         if not lkeys or not ekeys or (lkeys & ekeys):
-            e.update(j=int(e.get("j", 0)) + 1, x=0.0)
+            e.update(j=int(e.get("j", 0)) + 1, I=0.0, x=0.0)
 
 def _accept(agent_dir, L, e, stats, ts):
     _apply_guidance_op(agent_dir, L, e["op"], e["target"], e["diff"], scope=e.get("scope", "global"), deviation_key=e.get("deviation_key"), now=ts)
@@ -329,7 +338,7 @@ def _handle_observation(agent_dir, L, ev, stats):
             e.setdefault("seen_occasions", []).append(occ)
         old_len = len(_unit(L, e.get("target"))["text"]) if _unit(L, e.get("target")) else 0
         zp = _norm_z(z, (0 if e["op"] == "delete" else len(e.get("diff", ""))) - (old_len if e["op"] != "add" else 0))
-        turn = settle(L, f"edit:{edit_id}", (1.0 + zp) / 2.0, arm="act")["turn"]
+        turn = settle(L, f"edit:{edit_id}", (1.0 + zp) / 2.0, arm="act", trial=True)["turn"]
         if turn == "switch":
             _accept(agent_dir, L, e, stats, ts)
         elif turn == "survive":
