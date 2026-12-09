@@ -15,6 +15,7 @@ CFG = { # defaults
     "context_tokens": 100000,
     "multimodal_support": False,
     "provider": "",
+    "trigger_annealing": False,
     "opt": [],
     "life_tail": 50,
     "memory_limit": 10000,
@@ -333,9 +334,21 @@ def stash_messages(args):
         return "nothing safe to stash"
 
     target = "\n".join(lines[s:e])
+    compaction_prompt = (
+        "Compact this conversation segment so you can continue cleanly; the raw lines are stashed.\n"
+        "Be terse and factual. Use these sections (skip empty ones):\n"
+        "1. Intent & constraints: user goals, corrections, and active rules verbatim (with scope/exceptions)\n"
+        "2. Decisions & state: what was decided and current state\n"
+        "3. Files & breadcrumbs: exact paths, symbols, commands, and what changed\n"
+        "4. Errors & fixes: what failed and what resolved it\n"
+        "5. Facts & entities: exact numbers, versions, IDs, names and roles\n"
+        "6. Tasks & next step: status (done/in-progress/pending/blocked) and exact next step\n"
+        "When a newer message overrides an earlier value/decision, keep only the new one and add `(replaced: <old>)`. "
+        "Drop cancelled/reverted items; keep active rules regardless of age.\n\n"
+    )
     try:
         response = llm(
-            [{"role": "user", "content": "Summarize this conversation segment in 1 paragraph. Be terse, factual.\n\n" + target}],
+            [{"role": "user", "content": compaction_prompt + target}],
             None,
         )
         summary = (response.get("content") or "").strip()
@@ -653,9 +666,230 @@ def _exec_stash_directive(arg):
         stash_messages({})
     life(f"[stash directive] {arg or 'default'}")
 
+# ---------- trigger annealing ----------
+
+_FLINCH = (
+    "Wait — pause and consider checking traces.jsonl.",
+    "Hold on — something here feels familiar; check traces.jsonl before committing.",
+    "Wait — strongly familiar; think again and check traces.jsonl first.",
+    "STOP — unmistakably familiar! Think again and check traces.jsonl right now.",
+)
+
+
+class GeminiDecisionModel:
+    def __init__(self, model="gemini-decision-1", api_key=None, base_url="https://generativelanguage.googleapis.com", max_input_tokens=262_144, max_questions=1_000):
+        self.model, self.base_url = model, base_url.rstrip("/")
+        self.api_key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        self.max_input_tokens, self.max_questions = int(max_input_tokens), int(max_questions)
+
+    def decide(self, state, questions):
+        if not self.api_key: raise ValueError("GEMINI_API_KEY required")
+        if not questions: return {}
+        avail = max(1024, int(self.max_input_tokens * 3.0) - len(json.dumps(questions)))
+        if len(state) > avail:
+            h = max(256, avail // 5)
+            state = state[:h] + "\n[...truncated...]\n" + state[-(avail - h):]
+        for i in range(4):
+            r = requests.post(f"{self.base_url}/v1beta/decisions", headers={"x-goog-api-key": self.api_key},
+                              json={"model": self.model, "input": state, "questions": questions}, timeout=30)
+            if r.ok:
+                return {k: float(v.get("noul", v.get("probability", 0.0))) for k, v in (r.json().get("answers") or {}).items()}
+            if r.status_code in (400, 401, 403, 404) or i == 3:
+                raise RuntimeError(f"HTTP {r.status_code}: {r.text[:300]}")
+            time.sleep(1.5 * (i + 1))
+
+
+def _q(inst, t, f):
+    return {"type": "noul", "instructions": inst, "criteria": {"true_description": t, "false_description": f}}
+
+
+def _ta_parse(content, has_tools=False):
+    unflinch = cue = intent = None
+    lines, i = (content or "").splitlines(), 0
+    while i < len(lines):
+        s = lines[i].strip()
+        if not s: i += 1; continue
+        if unflinch is None and (m := re.match(r"(?i)^UNFLINCH\s*:\s*(.+)$", s)): unflinch = m[1].strip(); i += 1; continue
+        if cue is None and (m := re.match(r"(?i)^CUE\s*:\s*(.+)$", s)):
+            w = re.search(r"(?i)(WHEN\s+.+?\bDO\s+.+)", m[1]); cue = (w[1] if w else m[1]).strip(); i += 1; continue
+        if intent is None and (m := re.match(r"(?i)^INTENT\s*:\s*(.+)$", s)):
+            w = re.search(r"(?i)(WHEN\s+.+?\bDO\s+.+)", m[1]); intent = (w[1] if w else m[1]).strip(); i += 1; continue
+        if has_tools and intent is None and (m := re.match(r"(?i)^(WHEN\s+.+?\bDO\s+.+)$", s)): intent = m[1].strip(); i += 1; continue
+        break
+    return unflinch, cue, intent, ("\n".join(lines[i:]).strip() or (content or "").strip())
+
+
+def _ta_traj(messages, proposed="", intent=""):
+    lines = []
+    for m in messages[-30:]:
+        if (role := m.get("role") or "") == "system": continue
+        c = m.get("content") or ""
+        if isinstance(c, list): c = " ".join(str(p.get("text", "")) if isinstance(p, dict) else str(p) for p in c)
+        if tcs := m.get("tool_calls"):
+            s = ", ".join(f"{t['function']['name']}({str(t['function'].get('arguments', ''))[:240]})" for t in tcs if isinstance(t.get("function"), dict))
+            lines.append(f"{role} [TOOL_CALL]: {s}" + (f" | {str(c)[:300]}" if c else ""))
+        elif c: lines.append(f"{role}: {str(c)[:1000]}")
+    if intent: lines.append(f"PROPOSED_INTENT: {intent}")
+    if proposed: lines.append(f"PROPOSED_ACTION: {proposed}")
+    return "\n".join(lines)
+
+
+def _ta_desc(assistant, body=None):
+    if tcs := assistant.get("tool_calls"):
+        return "; ".join(f"{(t.get('function') or {}).get('name', '')}({str((t.get('function') or {}).get('arguments', ''))[:300]})" for t in tcs)
+    return f"reply_to_user: {(body if body is not None else (assistant.get('content') or '')).strip()[:400]}"
+
+
+def _ta_trace_turn(messages, oi):
+    start = next((i for i in range(oi - 1, -1, -1) if messages[i].get("role") == "user" and not str(messages[i].get("content") or "").startswith("<system-message>[start]")), max(0, oi - 4))
+    skip_ids, out = set(), []
+    for m in messages[start:oi + 1]:
+        role = m.get("role")
+        if role == "tool" and m.get("tool_call_id") in skip_ids: continue
+        if tcs := m.get("tool_calls"):
+            trace_tcs = [t["id"] for t in tcs if "traces.jsonl" in str((t.get("function") or {}).get("arguments", ""))]
+            skip_ids.update(trace_tcs)
+            if len(trace_tcs) == len(tcs): continue
+        rec = {"role": role, "content": str(m.get("content") or "")[:600 if role == "tool" else 1500]}
+        if tcs: rec["tool_calls"] = [{"name": (t.get("function") or {}).get("name", ""), "args": str((t.get("function") or {}).get("arguments", ""))[:300]} for t in tcs if t["id"] not in skip_ids]
+        out.append(rec)
+    return out[-6:]
+
+
+class TriggerAnnealing:
+    """Raw `traces.jsonl` + self-tuning `cues.json` pre-action gate."""
+
+    def __init__(self, agent_dir, cfg, decision_model=None):
+        self.dir = pathlib.Path(agent_dir)
+        self.traces_path, self.cues_path = self.dir / "traces.jsonl", self.dir / "cues.json"
+        self.traces_path.touch(exist_ok=True)
+        ta_cfg = cfg.get("trigger_annealing") if isinstance(cfg.get("trigger_annealing"), dict) else {}
+        self.dm = decision_model or GeminiDecisionModel(**{k: ta_cfg[k] for k in ("model", "api_key", "base_url", "max_input_tokens", "max_questions") if k in ta_cfg})
+        d = json.loads(self.cues_path.read_text()) if self.cues_path.exists() else {}
+        self.tau, self._next_id = float(ta_cfg.get("tau", d.get("tau", 0.35))), int(d.get("next_id", 1))
+        self.stats = {"queries": 0, "fires": 0, "saves": 0, "false_alarms": 0, "mutations": 0, "culled": 0, **(d.get("stats") or {})}
+        self.cues = list(d.get("cues") or [])
+        self._last_obs, self._active, self._pending, self._flinched_turn, self._born_turn = -1, None, None, False, set()
+
+    def active_cues(self):
+        return [c for c in self.cues if c.get("active", True)]
+
+    def add_cue(self, pattern, *, valence="negative", negations=None, trace_id=""):
+        pat = pattern.strip()
+        val = "positive" if str(valence).lower().startswith("pos") else "negative"
+        negs = [n.strip() for n in (negations or []) if n and n.strip()]
+        for c in self.active_cues():
+            if c["pattern"].lower() == pat.lower() and c["valence"] == val and c.get("negations", []) == negs:
+                return c
+        c = {"id": f"cue_{self._next_id:04d}", "pattern": pat, "valence": val,
+             "negations": negs, "trace_id": str(trace_id), "saves": 0, "false_alarms": 0, "active": True}
+        self._next_id += 1; self.cues.append(c); return c
+
+    def save(self):
+        tmp = self.cues_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"tau": self.tau, "next_id": self._next_id, "stats": self.stats, "cues": self.cues}, indent=2))
+        tmp.replace(self.cues_path)
+
+    def system_prompt_block(self):
+        return ("<trigger-annealing>\n"
+                "Before acting, emit: `INTENT: WHEN <situation>, DO <action>` (factual, concrete tool names, no specific target IDs).\n"
+                "On `[trace logged: ...]`, emit `CUE: WHEN <situation>, DO <action>` if worth catching next time (for negative outcomes, name the action that led to the issue, not the fix).\n"
+                "On a flinch, inspect `traces.jsonl` as needed and emit `UNFLINCH: useful — <why>` or `UNFLINCH: false_alarm — <why>`.\n"
+                "</trigger-annealing>")
+
+    def pending_signal(self):
+        out = f"\n[trace logged: {self._pending['trace_id']} ({self._pending['valence']})]" if self._pending else ""
+        return out + ("\n[flinch pending]" if self._active else "")
+
+    def record_outcome(self, cue_ids, saved, exception_note=""):
+        by_id, note = {c["id"]: c for c in self.cues}, exception_note.strip()
+        for cid in cue_ids:
+            c = by_id.get(cid)
+            if not c or not c.get("active", True): continue
+            if saved:
+                c["saves"] += 1; self.stats["saves"] += 1
+            else:
+                c["false_alarms"] += 1; self.stats["false_alarms"] += 1
+                if note and note not in c["negations"]:
+                    c["negations"].append(note); self.stats["mutations"] += 1
+                if c["false_alarms"] >= c["saves"] + 2:
+                    c["active"] = False; self.stats["culled"] += 1
+
+    def on_inbound(self, messages, life_fn=None):
+        self._born_turn.clear()
+        if len(messages) <= self._last_obs: self._last_obs = -1
+        oi = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") in ("user", "tool")), -1)
+        if oi <= self._last_obs: return
+        self._last_obs = oi
+        if messages[oi].get("role") == "tool" and self._active is not None: return
+        self._flinched_turn = False
+        if messages[oi].get("role") == "user": self._active = None
+        if oi < 1: return
+        txt = str(messages[oi].get("content") or "").strip()
+        if not txt or txt.startswith("<system-message>[start]"): return
+        probs = self.dm.decide(_ta_traj(messages[:oi + 1]), {
+            "neg_surprise": _q("Did the latest user message or tool output report a mistake, error, test failure, pushback, or rejection of the assistant's recent action?",
+                               "Explicit correction, pushback, rejection, command/test failure, or error.", "Normal continuation, routine tool output, unrelated request, or neutral/positive reply."),
+            "pos_surprise": _q("Did the latest user message or tool output strongly praise or confirm a non-obvious preference/approach worth remembering?",
+                               "Explicit praise, preference confirmation, or notable non-obvious breakthrough.", "Routine output, normal acknowledgement, or unrelated message."),
+        })
+        p_neg, p_pos = float(probs.get("neg_surprise", 0.0)), float(probs.get("pos_surprise", 0.0))
+        if p_neg < 0.5 and p_pos < 0.5: return
+        valence, tid = ("negative" if p_neg >= p_pos else "positive"), f"tr_{int(time.time() * 1000)}"
+        with self.traces_path.open("a") as f:
+            f.write(json.dumps({"trace_id": tid, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "valence": valence,
+                                "p_neg": round(p_neg, 4), "p_pos": round(p_pos, 4), "messages": _ta_trace_turn(messages, oi)}, ensure_ascii=False) + "\n")
+        self._pending = {"trace_id": tid, "valence": valence}
+        if life_fn: life_fn(f"[trigger-annealing recorded] {tid} valence={valence}")
+
+    def check_before_action(self, messages, assistant, life_fn=None):
+        unflinch, cue_line, intent, body = _ta_parse(str(assistant.get("content") or ""), bool(assistant.get("tool_calls")))
+        if self._pending is not None:
+            pc, self._pending = self._pending, None
+            if cue_line and not re.match(r"(?i)^(none|skip|n/?a)\b", cue_line) and len(cue_line) >= 8:
+                c = self.add_cue(cue_line[:220], valence=pc["valence"], trace_id=pc["trace_id"])
+                self._born_turn.add(c["id"]); self.save()
+                if life_fn: life_fn(f"[trigger-annealing cue] {c['id']} valence={pc['valence']} pat={c['pattern'][:100]!r}")
+        if self._active is not None and unflinch is not None:
+            useful = unflinch.lower().startswith(("useful", "yes", "save"))
+            note = "" if useful else re.sub(r"(?i)^(?:false[\s_-]*alarm|not useful|no)[\s:,\-–—]*", "", unflinch).strip()[:200]
+            af, self._active = self._active, None
+            self.record_outcome(af["cue_ids"], saved=useful, exception_note=note); self.save()
+            if life_fn: life_fn(f"[trigger-annealing unflinch] cues={af['cue_ids']} useful={useful} note={note[:100]!r} tau={self.tau}")
+
+        if self._flinched_turn: return ""
+        self.stats["queries"] += 1
+        hot, hits, desc = self.active_cues(), [], _ta_desc(assistant, body)
+        if hot:
+            state, step = _ta_traj(messages, desc, intent or ""), max(1, int(getattr(self.dm, "max_questions", 1000)))
+            for s in range(0, len(hot), step):
+                batch = hot[s:s + step]
+                qs = {c["id"]: _q(
+                    f"Could the agent's PROPOSED_INTENT or PROPOSED_ACTION involve, lead to, or repeat this past pattern ({c['valence']})? Pattern: {c['pattern']}"
+                    + (f" | Exclude when: {'; '.join(c['negations'])}" if c.get("negations") else ""),
+                    "The proposed intent or action plausibly involves, leads to, or repeats this pattern in the current context (and is not covered by an exclusion).",
+                    "Unrelated task or routine reply (e.g. thanks/acknowledgement), clearly different action with no overlap, or explicitly covered by an exclusion.",
+                ) for c in batch}
+                probs = self.dm.decide(state, qs)
+                hits.extend({"cue_id": c["id"], "prob": round(float(probs.get(c["id"], 0.0)), 4), "saves": c["saves"]}
+                            for c in batch if float(probs.get(c["id"], 0.0)) >= self.tau)
+        hits.sort(key=lambda h: (h["prob"], h["saves"]), reverse=True)
+        matched = [h for h in hits[:3] if h["cue_id"] not in self._born_turn]
+        if not matched: return ""
+
+        self.stats["fires"] += 1
+        self._flinched_turn = True
+        top_p, cids = matched[0]["prob"], [h["cue_id"] for h in matched]
+        cue_txt = _FLINCH[min(len(_FLINCH) - 1, int(min(1.0, max(0.0, (top_p - self.tau) / max(1e-6, 1.0 - self.tau))) * len(_FLINCH)))]
+        self._active = {"cue_ids": cids, "score": top_p}
+        self.save()
+        if life_fn: life_fn(f"[trigger-annealing flinch] score={top_p:.3f} cues={cids} intent={(intent or '')[:80]!r} action={desc[:80]}")
+        return f"<system-message>[{cue_txt}] traces: {self.traces_path}</system-message>"
+
+
 # ---------- main loop ----------
 
-def build_system():
+def build_system(extra_block=""):
     soul = pathlib.Path(f"{AGENT_DIR}/SOUL.md").read_text()
     harness = globals().get("_HARNESS_SRC") or (globals().update(_HARNESS_SRC=pathlib.Path(__file__).read_text()) or globals()["_HARNESS_SRC"])
     memory = pathlib.Path(f"{AGENT_DIR}/MEMORY.md").read_text()
@@ -665,10 +899,11 @@ def build_system():
     sub = ""
     if pathlib.Path(AGENT_DIR).resolve().name != "subconscious" and (pathlib.Path(AGENT_DIR).resolve().parent / "subconscious").is_dir():
         sub = ("<subconscious>\nYou have a subconscious: a sibling agent in subconscious/ that reviews your stream and generates helpful system messages.</subconscious>\n\n")
+    extra = f"\n\n{extra_block}" if extra_block else ""
     return (f"<soul>\n{soul}\n</soul>\n\n"
             f"<harness>\n{harness}\n</harness>\n\n"
             f"{sub}"
-            f"<memory>\n{memory}\n</memory>")
+            f"<memory>\n{memory}\n</memory>{extra}")
 
 def life_block():
     chunk = 65536
@@ -728,6 +963,13 @@ def main():
         except Exception as e:
             life(f"[provider load failed] {e}")
             fatal("configured provider could not be loaded; check LIFE.md")
+    ta_hook = None
+    if CFG.get("trigger_annealing"):
+        try:
+            ta_hook = TriggerAnnealing(AGENT_DIR, CFG)
+            life(f"[trigger-annealing loaded] cues={len(ta_hook.active_cues())}")
+        except Exception as e:
+            life(f"[trigger-annealing load failed] {e}")
     pathlib.Path(f"{AGENT_DIR}/MEMORY.md").touch(exist_ok=True)
     pathlib.Path(f"{AGENT_DIR}/messages.jsonl").touch(exist_ok=True)
     for extra in sys.argv[2:]:  # extra agent dirs each get their own process
@@ -761,36 +1003,65 @@ def main():
             last_hash = file_hash()
             continue
 
-        system, life_tail, messages = build_system(), life_block(), load_messages()
+        ta_prompt = ta_hook.system_prompt_block() if ta_hook is not None else ""
+        system, life_tail, messages = build_system(ta_prompt), life_block(), load_messages()
         if len(system) + len(life_tail) + sum(len(json.dumps(m)) for m in messages) > (CFG["context_tokens"] * 4 * 0.8): # ≈4 chars/token, 20% buffer
             life(f"[stash_messages] {stash_messages({})}")
-            system, life_tail, messages = build_system(), life_block(), load_messages()
+            system, life_tail, messages = build_system(ta_prompt), life_block(), load_messages()
 
-        try:
-            msg = llm_w_retry(
-                [{"role": "system", "content": system}] + messages + [{"role": "user", "content": f"<system-message>{life_tail}</system-message>"}],
-                tools=TOOL_SCHEMAS)
-        except GenerationLimitError as error:
-            life(f"[generation limit; waiting for new input] {error}")
-            last_hash = file_hash()
-            owe_turn = load_messages() != messages
+        if ta_hook is not None:
+            try:
+                ta_hook.on_inbound(messages, life_fn=life)
+            except Exception as e:
+                life(f"[trigger-annealing inbound error] {e}")
+
+        transient = []
+        while True:
+            ta_note = ta_hook.pending_signal() if ta_hook is not None else ""
+            try:
+                msg = llm_w_retry(
+                    [{"role": "system", "content": system}] + messages + [{"role": "user", "content": f"<system-message>{life_tail}{ta_note}</system-message>"}] + transient,
+                    tools=TOOL_SCHEMAS)
+            except GenerationLimitError as error:
+                life(f"[generation limit; waiting for new input] {error}")
+                last_hash = file_hash()
+                owe_turn = load_messages() != messages
+                msg = None
+                break
+            except SystemExit as e:
+                # a context-window 4xx would otherwise crash-loop forever under Restart=always
+                # (the char-estimate overflow check never trips when config context_tokens > the model's real window)
+                if _shutdown.is_set():
+                    raise
+                life(str(e))
+                legacy = re.match(r"fatal llm error (\d+):", str(e))
+                context_error = getattr(e, "context_error", False) or bool(legacy and FatalLLMError(int(legacy[1]), str(e)).context_error)
+                r = stash_messages({}) if context_error else ""
+                if not r[:1].isdigit():  # "N lines stashed …" = progress; anything else, die as before
+                    sys.exit(78)
+                life(f"[emergency stash after fatal llm error] {r}")
+                last_hash = ""
+                msg = None
+                break
+            assistant = {"role": "assistant", "content": msg.get("content") or "",
+                         **{k: msg[k] for k in ("reasoning_content", "tool_calls", "provider_state") if msg.get(k)}}
+            if ta_hook is not None:
+                try:
+                    notice = ta_hook.check_before_action(messages + transient, assistant, life_fn=life)
+                except Exception as e:
+                    life(f"[trigger-annealing check error] {e}")
+                    notice = ""
+                if notice:
+                    transient.append(assistant)
+                    if assistant.get("tool_calls"):
+                        for tc in assistant["tool_calls"]:
+                            transient.append({"role": "tool", "tool_call_id": tc["id"], "content": notice})
+                    else:
+                        transient.append({"role": "user", "content": notice})
+                    continue
+            break
+        if msg is None:
             continue
-        except SystemExit as e:
-            # a context-window 4xx would otherwise crash-loop forever under Restart=always
-            # (the char-estimate overflow check never trips when config context_tokens > the model's real window)
-            if _shutdown.is_set():
-                raise
-            life(str(e))
-            legacy = re.match(r"fatal llm error (\d+):", str(e))
-            context_error = getattr(e, "context_error", False) or bool(legacy and FatalLLMError(int(legacy[1]), str(e)).context_error)
-            r = stash_messages({}) if context_error else ""
-            if not r[:1].isdigit():  # "N lines stashed …" = progress; anything else, die as before
-                sys.exit(78)
-            life(f"[emergency stash after fatal llm error] {r}")
-            last_hash = ""
-            continue
-        assistant = {"role": "assistant", "content": msg.get("content") or "",
-                     **{k: msg[k] for k in ("reasoning_content", "tool_calls", "provider_state") if msg.get(k)}}
         owe_turn = False
 
         i, inbound = next(((i, m) for i, m in reversed(list(enumerate(messages))) if m.get("role") == "user"), (None, {}))
