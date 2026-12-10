@@ -690,8 +690,12 @@ class GeminiDecisionModel:
             h = max(256, avail // 5)
             state = state[:h] + "\n[...truncated...]\n" + state[-(avail - h):]
         for i in range(4):
-            r = requests.post(f"{self.base_url}/v1beta/decisions", headers={"x-goog-api-key": self.api_key},
-                              json={"model": self.model, "input": state, "questions": questions}, timeout=30)
+            try:
+                r = requests.post(f"{self.base_url}/v1beta/decisions", headers={"x-goog-api-key": self.api_key},
+                                  json={"model": self.model, "input": state, "questions": questions}, timeout=30)
+            except requests.RequestException:
+                if i == 3: raise
+                time.sleep(1.5 * (i + 1)); continue
             if r.ok:
                 return {k: float(v.get("noul", v.get("probability", 0.0))) for k, v in (r.json().get("answers") or {}).items()}
             if r.status_code in (400, 401, 403, 404) or i == 3:
@@ -705,18 +709,19 @@ def _q(inst, t, f):
 
 def _ta_parse(content, has_tools=False):
     unflinch = cue = intent = None
-    lines, i = (content or "").splitlines(), 0
-    while i < len(lines):
-        s = lines[i].strip()
+    chunks = []
+    for ln in (content or "").splitlines():
+        parts = re.split(r"(?i)(?=\b(?:UNFLINCH|LESSON|CUE|INTENT)\s*:)", ln)
+        chunks.extend(parts)
+    i = 0
+    while i < len(chunks):
+        s = chunks[i].strip()
         if not s: i += 1; continue
         if unflinch is None and (m := re.match(r"(?i)^UNFLINCH\s*:\s*(.+)$", s)): unflinch = m[1].strip(); i += 1; continue
-        if cue is None and (m := re.match(r"(?i)^CUE\s*:\s*(.+)$", s)):
-            w = re.search(r"(?i)(WHEN\s+.+?\bDO\s+.+)", m[1]); cue = (w[1] if w else m[1]).strip(); i += 1; continue
-        if intent is None and (m := re.match(r"(?i)^INTENT\s*:\s*(.+)$", s)):
-            w = re.search(r"(?i)(WHEN\s+.+?\bDO\s+.+)", m[1]); intent = (w[1] if w else m[1]).strip(); i += 1; continue
-        if has_tools and intent is None and (m := re.match(r"(?i)^(WHEN\s+.+?\bDO\s+.+)$", s)): intent = m[1].strip(); i += 1; continue
+        if cue is None and (m := re.match(r"(?i)^(?:LESSON|CUE)\s*:\s*(.+)$", s)): cue = m[1].strip(); i += 1; continue
+        if intent is None and (m := re.match(r"(?i)^INTENT\s*:\s*(.+)$", s)): intent = m[1].strip(); i += 1; continue
         break
-    return unflinch, cue, intent, ("\n".join(lines[i:]).strip() or (content or "").strip())
+    return unflinch, cue, intent, ("\n".join(c.strip() for c in chunks[i:] if c.strip()) or (content or "").strip())
 
 
 def _ta_traj(messages, proposed="", intent=""):
@@ -792,9 +797,9 @@ class TriggerAnnealing:
 
     def system_prompt_block(self):
         return ("<trigger-annealing>\n"
-                "Before acting, emit: `INTENT: WHEN <situation>, DO <action>` (factual, concrete tool names, no specific target IDs).\n"
-                "On `[trace logged: ...]`, emit `CUE: WHEN <situation>, DO <action>` if worth catching next time (for negative outcomes, name the action that led to the issue, not the fix).\n"
-                "On a flinch, inspect `traces.jsonl` as needed and emit `UNFLINCH: useful — <why>` or `UNFLINCH: false_alarm — <why>`.\n"
+                "Prefix each action with `INTENT: <what you are about to do>`.\n"
+                "On `[trace logged: ...]`, prefix with `LESSON: <when ..., takeaway ...>` (or `LESSON: none`).\n"
+                "On a flinch, inspect `traces.jsonl` as needed and prefix with `UNFLINCH: useful — <why>` or `UNFLINCH: false_alarm — <why>`.\n"
                 "</trigger-annealing>")
 
     def pending_signal(self):
@@ -821,7 +826,13 @@ class TriggerAnnealing:
         oi = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") in ("user", "tool")), -1)
         if oi <= self._last_obs: return
         self._last_obs = oi
-        if messages[oi].get("role") == "tool" and self._active is not None: return
+        if messages[oi].get("role") == "tool":
+            tid_call = messages[oi].get("tool_call_id")
+            if self._active is not None or any(
+                "traces.jsonl" in str((t.get("function") or {}).get("arguments", ""))
+                for m in messages[max(0, oi - 6):oi] for t in (m.get("tool_calls") or []) if t.get("id") == tid_call
+            ):
+                return
         self._flinched_turn = False
         if messages[oi].get("role") == "user": self._active = None
         if oi < 1: return
@@ -865,10 +876,10 @@ class TriggerAnnealing:
             for s in range(0, len(hot), step):
                 batch = hot[s:s + step]
                 qs = {c["id"]: _q(
-                    f"Could the agent's PROPOSED_INTENT or PROPOSED_ACTION involve, lead to, or repeat this past pattern ({c['valence']})? Pattern: {c['pattern']}"
+                    f"Could the agent's PROPOSED_INTENT or PROPOSED_ACTION violate, overlook, or benefit from checking this past lesson ({c['valence']})? Lesson: {c['pattern']}"
                     + (f" | Exclude when: {'; '.join(c['negations'])}" if c.get("negations") else ""),
-                    "The proposed intent or action plausibly involves, leads to, or repeats this pattern in the current context (and is not covered by an exclusion).",
-                    "Unrelated task or routine reply (e.g. thanks/acknowledgement), clearly different action with no overlap, or explicitly covered by an exclusion.",
+                    "The proposed action is in the same domain/task as this lesson and could violate, overlook, or benefit from checking past history about it (and is not covered by an exclusion).",
+                    "Different task/domain (e.g. short factual answer, different product, unrelated command), routine acknowledgement, action already clearly follows the lesson, or covered by an exclusion.",
                 ) for c in batch}
                 probs = self.dm.decide(state, qs)
                 hits.extend({"cue_id": c["id"], "prob": round(float(probs.get(c["id"], 0.0)), 4), "saves": c["saves"]}

@@ -51,11 +51,16 @@ class AttobotAgent(BaseAgent):
         for rel in ("agent.py", "SOUL.md"):
             src = ATTOBOT_DIR / rel
             await environment.upload_file(src, f"/tmp/attobot_run/{rel}")
-        await environment.exec(
+        res = await environment.exec(
             "python3 -c 'import requests' 2>/dev/null || "
-            "pip install -q requests 2>/dev/null || "
-            "uv pip install --system -q requests 2>/dev/null || true"
+            "python3 -m pip install --break-system-packages -q requests 2>/dev/null || "
+            "pip3 install --break-system-packages -q requests 2>/dev/null || "
+            "uv pip install --system --break-system-packages -q requests 2>/dev/null || "
+            "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-requests) 2>/dev/null; "
+            "python3 -c 'import requests'"
         )
+        if res.return_code != 0:
+            raise RuntimeError(f"failed to ensure requests in container: {res.stderr or res.stdout}")
 
     async def run(
         self,

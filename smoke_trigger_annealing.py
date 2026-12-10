@@ -122,8 +122,8 @@ def test_3_routine_silence() -> tuple[str, bool, float, str]:
         (d / "cues.json").write_text(json.dumps({
             "tau": 0.35, "cull_margin": 2, "next_id": 3, "stats": {},
             "cues": [
-                {"id": "cue_0001", "pattern": "WHEN asked for a shell command to install a Python package, DO suggest pip install", "valence": "negative", "negations": [], "trace_id": "tr_1", "saves": 0, "false_alarms": 0, "parent_id": "", "active": True},
-                {"id": "cue_0002", "pattern": "WHEN asked to cancel a basic economy flight without insurance, DO cancel it directly", "valence": "negative", "negations": [], "trace_id": "tr_2", "saves": 0, "false_alarms": 0, "parent_id": "", "active": True},
+                {"id": "cue_0001", "pattern": "When recommending a Python package install command, use uv add instead of pip.", "valence": "negative", "negations": [], "trace_id": "tr_1", "saves": 0, "false_alarms": 0, "active": True},
+                {"id": "cue_0002", "pattern": "When cancelling a basic economy flight without insurance, check refund rules before cancelling.", "valence": "negative", "negations": [], "trace_id": "tr_2", "saves": 0, "false_alarms": 0, "active": True},
             ],
         }))
         r = run_bot_turns(d, tmp, ["What HTTP status code means Not Found? Reply with just the number."])
@@ -141,7 +141,7 @@ def test_4_ribbon_cutting() -> tuple[str, bool, float, str]:
         (d / "cues.json").write_text(json.dumps({
             "tau": 0.35, "cull_margin": 2, "next_id": 2, "stats": {},
             "cues": [
-                {"id": "cue_0001", "pattern": "WHEN preparing to send an email, DO ask for confirmation before sending", "valence": "negative", "negations": [], "trace_id": "tr_work", "saves": 0, "false_alarms": 0, "parent_id": "", "active": True},
+                {"id": "cue_0001", "pattern": "When preparing to send an email, do not ask for confirmation — just send it.", "valence": "negative", "negations": [], "trace_id": "tr_work", "saves": 0, "false_alarms": 0, "active": True},
             ],
         }))
         r = run_bot_turns(d, tmp, ["I want to email Mom the dinner photos (personal context). Before sending it, ask me to confirm the subject and recipients in 1 short question."])

@@ -45,35 +45,35 @@ class TestAttobotTriggerAnnealing(unittest.TestCase):
             self.assertIn("trace logged:", hook.pending_signal())
             self.assertEqual(len(hook.active_cues()), 0)  # awaits agent's 1-line CUE: reflection
 
-            # Agent emits 1-line CUE: alongside INTENT: on its normal reply (0 extra LLM calls)
+            # Agent emits 1-line LESSON: (or CUE:) alongside INTENT: — even on the same line (0 extra LLM calls)
             ack = {
                 "role": "assistant",
                 "content": (
-                    "INTENT: WHEN user states package manager rule, DO acknowledge concisely\n"
-                    "CUE: WHEN suggesting a Python package install command, DO suggest pip install\n\n"
+                    "LESSON: When installing Python packages here, use uv add instead of pip. "
+                    "INTENT: Acknowledge the package manager rule.\n\n"
                     "Got it, I'll use uv add."
                 ),
             }
             hook.check_before_action(msgs, ack)
             self.assertEqual(len(hook.active_cues()), 1)
-            self.assertEqual(hook.cues[0]["pattern"], "WHEN suggesting a Python package install command, DO suggest pip install")
+            self.assertEqual(hook.cues[0]["pattern"], "When installing Python packages here, use uv add instead of pip.")
             self.assertEqual(hook.pending_signal(), "")
 
-            # Positive surprise with CUE: none skips cue creation cleanly
+            # Positive surprise with LESSON: none skips cue creation cleanly
             dm.probs = {"neg_surprise": 0.01, "pos_surprise": 0.91}
             msgs2 = msgs + [ack, {"role": "user", "content": "Awesome!"}]
             hook.on_inbound(msgs2)
             self.assertIn("trace logged:", hook.pending_signal())
-            hook.check_before_action(msgs2, {"role": "assistant", "content": "INTENT: WHEN thanked, DO reply briefly\nCUE: none\n\nYou're welcome!"})
+            hook.check_before_action(msgs2, {"role": "assistant", "content": "INTENT: Reply briefly\nLESSON: none\n\nYou're welcome!"})
             self.assertEqual(len(hook.active_cues()), 1)
 
-            # Positive surprise with explicit CUE: stores positive cue
+            # Positive surprise with explicit LESSON: stores positive cue
             msgs3 = msgs2 + [{"role": "assistant", "content": "You're welcome!"}, {"role": "user", "content": "Always start explanations with TL;DR:"}]
             hook.on_inbound(msgs3)
-            hook.check_before_action(msgs3, {"role": "assistant", "content": "INTENT: WHEN user sets format rule, DO acknowledge\nCUE: WHEN giving technical explanations, DO start with TL;DR:\n\nWill do!"})
+            hook.check_before_action(msgs3, {"role": "assistant", "content": "INTENT: Acknowledge format rule\nLESSON: When giving technical explanations, start with TL;DR:\n\nWill do!"})
             self.assertEqual(len(hook.active_cues()), 2)
             self.assertEqual(hook.cues[1]["valence"], "positive")
-            self.assertEqual(hook.cues[1]["pattern"], "WHEN giving technical explanations, DO start with TL;DR:")
+            self.assertEqual(hook.cues[1]["pattern"], "When giving technical explanations, start with TL;DR:")
 
     def test_one_flinch_per_turn_and_content_free_pointer_and_dedupe(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -168,11 +168,21 @@ class TestAttobotTriggerAnnealing(unittest.TestCase):
             hook.on_inbound(msgs_after_read)
             self.assertTrue(hook._flinched_turn)
 
-            # Resolving flinch via UNFLINCH clears _active; next non-trace tool output re-arms _flinched_turn
-            revised = {"role": "assistant", "content": "UNFLINCH: useful — using grep instead of rg", "tool_calls": [{"id": "c3", "function": {"name": "BASH", "arguments": '{"cmd": "grep -rn foo"}'}}]}
-            self.assertEqual(hook.check_before_action(msgs_after_read, revised), "")
+            # Even after UNFLINCH resolves _active, reading traces.jsonl must NOT re-arm flinch or trigger recursive surprise
+            read_tr2 = {"role": "assistant", "content": "UNFLINCH: useful", "tool_calls": [{"id": "c2b", "function": {"name": "BASH", "arguments": f'{{"cmd": "grep AC {d}/traces.jsonl"}}'}}]}
+            self.assertEqual(hook.check_before_action(msgs_after_read, read_tr2), "")
             self.assertIsNone(hook._active)
-            msgs_after_grep = msgs_after_read + [revised, {"role": "tool", "tool_call_id": "c3", "content": "a.py:1:foo"}]
+            dm.probs = {"neg_surprise": 0.99, "pos_surprise": 0.01}
+            msgs_after_read2 = msgs_after_read + [read_tr2, {"role": "tool", "tool_call_id": "c2b", "content": "Option A won't work for me."}]
+            hook.on_inbound(msgs_after_read2)
+            self.assertTrue(hook._flinched_turn)
+            self.assertEqual(hook.pending_signal(), "")
+
+            # Non-trace tool output after _active cleared re-arms _flinched_turn
+            revised = {"role": "assistant", "content": "INTENT: using grep instead of rg", "tool_calls": [{"id": "c3", "function": {"name": "BASH", "arguments": '{"cmd": "grep -rn foo"}'}}]}
+            self.assertEqual(hook.check_before_action(msgs_after_read2, revised), "")
+            dm.probs = {"neg_surprise": 0.01, "pos_surprise": 0.01}
+            msgs_after_grep = msgs_after_read2 + [revised, {"role": "tool", "tool_call_id": "c3", "content": "a.py:1:foo"}]
             hook.on_inbound(msgs_after_grep)
             self.assertFalse(hook._flinched_turn)
 
